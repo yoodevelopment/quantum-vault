@@ -1,0 +1,10 @@
+{
+  "name": "quantum-vault-scripts",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@noble/post-quantum": "^0.5.4",
+    "@stellar/stellar-sdk": "^17.4.0"
+  }
+}
