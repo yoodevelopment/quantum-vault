@@ -4,10 +4,12 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   ArrowUpRight,
+  Binary,
   Check,
   CheckCircle2,
   Clock,
   Copy,
+  Download,
   Eye,
   KeyRound,
   Layers,
@@ -20,6 +22,7 @@ import {
   Shield,
   ShieldAlert,
   ShieldCheck,
+  SlidersHorizontal,
   Terminal,
   Wallet,
   Zap,
@@ -37,6 +40,7 @@ import {
   connectFreighterWallet,
   createEnvelopeOnChain,
   createVaultOnChain,
+  decodeMuxedContractAddress,
   depositMuxedOnChain,
   executeWithdrawalOnChain,
   fetchFullVaultState,
@@ -44,15 +48,18 @@ import {
   generateMlDsa44Keypair,
   launchOneClickSandbox,
   pqApproveWithdrawalOnChain,
+  pqEmergencyFreezeVaultOnChain,
   pqFreezeAndCancelOnChain,
   pqUnfreezeAndRotateOnChain,
+  pqUpdateLimitOnChain,
   shortenAddress,
   spendOnChain,
   stellarExpertTxUrl,
   stellarLabContractUrl,
+  testForgedMlDsaSignatureOnChain,
 } from "@/lib/quantumVault";
 
-const STORAGE_KEY = "quantum-vault:sandbox:v1";
+const STORAGE_KEY = "quantum-vault:sandbox:v2";
 
 interface PersistedSession {
   mode: SignerMode;
@@ -61,6 +68,12 @@ interface PersistedSession {
   freighterPqSecret: string | null;
   vaultId: number;
   audits: AuditEntry[];
+}
+
+interface ForgedProofState {
+  rejected: boolean;
+  rpcError: string;
+  flippedByteHex: string;
 }
 
 function formatCountdown(secondsRemaining: number): string {
@@ -88,12 +101,24 @@ export function VaultConsole() {
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [nowSecs, setNowSecs] = useState<number>(0);
 
-  // New envelope form state
+  // New envelope form
   const [showNewEnv, setShowNewEnv] = useState(false);
   const [newEnvLabel, setNewEnvLabel] = useState("Contractors");
   const [newEnvLimit, setNewEnvLimit] = useState("40");
 
-  // Tick every second for live timelock countdowns (initialized client-side for Next.js 16 prerendering)
+  // Inspect Vault ID input
+  const [inspectIdInput, setInspectIdInput] = useState("1");
+
+  // Expanded per-envelope panels
+  const [decodedEnvId, setDecodedEnvId] = useState<number | null>(null);
+  const [customEnvId, setCustomEnvId] = useState<number | null>(null);
+  const [customSpendTo, setCustomSpendTo] = useState("");
+  const [customSpendAmount, setCustomSpendAmount] = useState("25");
+  const [customNewCap, setCustomNewCap] = useState("75");
+
+  // Live forged ML-DSA-44 RPC rejection proof
+  const [forgedProof, setForgedProof] = useState<ForgedProofState | null>(null);
+
   useEffect(() => {
     const tick = () => setNowSecs(Math.floor(Date.now() / 1000));
     tick();
@@ -111,7 +136,7 @@ export function VaultConsole() {
     []
   );
 
-  // Restore saved sandbox session from localStorage after confirming on-chain state
+  // Restore saved session after confirming live chain state
   useEffect(() => {
     let active = true;
     async function restore() {
@@ -147,7 +172,7 @@ export function VaultConsole() {
     try {
       window.localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
     } catch {
-      // ignore quota errors
+      // ignore storage quota errors
     }
   }, []);
 
@@ -159,7 +184,7 @@ export function VaultConsole() {
         timestamp: Date.now(),
       };
       setAudits((prev) => {
-        const updated = [full, ...prev].slice(0, 30);
+        const updated = [full, ...prev].slice(0, 40);
         if (vault && mode) {
           persistSession({
             mode,
@@ -186,7 +211,6 @@ export function VaultConsole() {
     }
   }
 
-  // Determine the active owner signer (sandbox hot OR rotated recovery key, OR Freighter)
   function getActiveOwnerSigner() {
     if (mode === "sandbox" && sandboxKeys && vault) {
       const isRotated = vault.owner === sandboxKeys.recoveryPublic;
@@ -204,10 +228,11 @@ export function VaultConsole() {
         publicKey: freighterAddress,
       };
     }
-    throw new Error("Read-only mode: launch Sandbox or connect Freighter to sign transactions.");
+    throw new Error(
+      "Read-only mode: launch 1-Click Sandbox or connect Freighter to sign."
+    );
   }
 
-  // Relayer/guardian transaction submitter (uses recovery account in sandbox to prove compromised hot key is NOT needed!)
   function getGuardianSubmitterSigner() {
     if (mode === "sandbox" && sandboxKeys) {
       return {
@@ -221,7 +246,7 @@ export function VaultConsole() {
         publicKey: freighterAddress,
       };
     }
-    throw new Error("No guardian signer available.");
+    throw new Error("No guardian submitter available.");
   }
 
   const pqSecretHex =
@@ -233,6 +258,7 @@ export function VaultConsole() {
 
   async function handleLaunchSandbox() {
     setErrorMsg(null);
+    setForgedProof(null);
     setBusyLabel("Initializing Stellar Protocol 30 sandbox...");
     try {
       const { keys, audits: initAudits } = await launchOneClickSandbox(
@@ -243,6 +269,7 @@ export function VaultConsole() {
       setFreighterAddress(null);
       setFreighterPqSecret(null);
       setAudits(initAudits);
+      setCustomSpendTo(keys.vendorPublic);
       await refreshChainState(keys.vaultId, keys.hotPublic);
       persistSession({
         mode: "sandbox",
@@ -261,11 +288,12 @@ export function VaultConsole() {
 
   async function handleConnectFreighter() {
     setErrorMsg(null);
+    setForgedProof(null);
     setBusyLabel("Connecting Freighter / Varial wallet (Testnet)...");
     try {
       const { address } = await connectFreighterWallet();
       setBusyLabel(
-        "Generating ML-DSA-44 post-quantum guardian key & creating Vault via Freighter..."
+        "Generating ML-DSA-44 guardian key & creating Vault via Freighter..."
       );
       const pq = generateMlDsa44Keypair();
       const signer = { type: "freighter" as const, publicKey: address };
@@ -305,58 +333,25 @@ export function VaultConsole() {
     }
   }
 
-  async function handleInspectVerifiedVault() {
+  async function handleInspectVault(targetId?: number) {
+    const idNum = targetId ?? Math.max(1, parseInt(inspectIdInput, 10) || 1);
     setErrorMsg(null);
-    setBusyLabel("Loading verified Protocol 30 Vault #1 from Stellar Testnet...");
+    setForgedProof(null);
+    setBusyLabel(`Loading Vault #${idNum} live from Stellar Testnet...`);
     try {
       setMode("readonly");
       setSandboxKeys(null);
       setFreighterAddress(null);
       setFreighterPqSecret(null);
-      setAudits([
-        {
-          id: "verified-rotate",
-          action: "pq_unfreeze_and_rotate",
-          capTag: "CAP-87",
-          detail: "Post-quantum ML-DSA-44 owner rotation (nonce=1) & unfreeze",
-          txHash:
-            "4f291aa3492bcf63299a74a050cfb3b5a0eba82c10a781045184a26f70d24fd1",
-          timestamp: Date.now() - 60_000,
-          meta: "2,420 B ML-DSA-44 sig",
-        },
-        {
-          id: "verified-freeze",
-          action: "pq_freeze_and_cancel",
-          capTag: "CAP-87",
-          detail:
-            "ML-DSA-44 verified on-chain: 150 XLM theft cancelled, refunded & vault frozen",
-          txHash:
-            "733f943c2c17a3fcc63e831115b496971a7cdc182c9f0650e3679485cd698a53",
-          timestamp: Date.now() - 120_000,
-          meta: "2,420 B ML-DSA-44 sig",
-        },
-        {
-          id: "verified-attack",
-          action: "spend (intercepted)",
-          capTag: "TIMELOCK",
-          detail: "150 XLM transfer exceeded 50 XLM cap → intercepted into timelock",
-          txHash:
-            "a56e450f43f913e7cac069ce6c0eb78f519523420964c60ce9373371b11340bc",
-          timestamp: Date.now() - 180_000,
-        },
-        {
-          id: "verified-deposit",
-          action: "deposit_muxed",
-          capTag: "CAP-84",
-          detail: "200 XLM routed to Envelope #1 via W... Muxed Contract Address",
-          txHash:
-            "5697abb92c9551a6097a6c7ca8d0d28462979a336a01bd808e2adba27a6f35d9",
-          timestamp: Date.now() - 240_000,
-        },
-      ]);
-      await refreshChainState(1);
+      setAudits([]);
+      await refreshChainState(idNum);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
+      setMode(null);
+      setErrorMsg(
+        err instanceof Error
+          ? err.message
+          : `Could not load Vault #${idNum} from Testnet.`
+      );
     } finally {
       setBusyLabel(null);
     }
@@ -372,6 +367,7 @@ export function VaultConsole() {
     setEnvelopes([]);
     setWithdrawals([]);
     setAudits([]);
+    setForgedProof(null);
     setErrorMsg(null);
   }
 
@@ -440,19 +436,22 @@ export function VaultConsole() {
   async function handleSpend(
     envItem: EnvelopeState,
     amountXlm: number,
-    isAttackSim: boolean
+    isAttackSim: boolean,
+    explicitRecipient?: string
   ) {
     if (!vault) return;
     setErrorMsg(null);
     setBusyLabel(
       isAttackSim
         ? `Simulating compromised hot-key drain (${amountXlm} XLM > cap)...`
-        : `Sending instant transfer (${amountXlm} XLM <= cap)...`
+        : `Sending ${amountXlm} XLM from '${envItem.label}'...`
     );
     try {
       const signer = getActiveOwnerSigner();
       const destination =
-        sandboxKeys?.vendorPublic || Keypair.random().publicKey();
+        explicitRecipient?.trim() ||
+        sandboxKeys?.vendorPublic ||
+        Keypair.random().publicKey();
       const res = await spendOnChain(signer, envItem.id, destination, amountXlm);
       if (res.outcome === "Queued") {
         pushAudit({
@@ -471,6 +470,87 @@ export function VaultConsole() {
         });
       }
       await refreshChainState(vault.id, vault.owner);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyLabel(null);
+    }
+  }
+
+  async function handlePqUpdateLimit(envItem: EnvelopeState, newCapXlm: number) {
+    if (!vault || !pqSecretHex) return;
+    setErrorMsg(null);
+    setBusyLabel(
+      `Signing LIMIT policy update (${newCapXlm} XLM) with ML-DSA-44 & submitting on-chain...`
+    );
+    try {
+      const submitter = getGuardianSubmitterSigner();
+      const res = await pqUpdateLimitOnChain(
+        submitter,
+        vault.id,
+        envItem.id,
+        newCapXlm,
+        vault.pqNonce,
+        pqSecretHex
+      );
+      pushAudit({
+        action: "pq_update_limit",
+        capTag: "CAP-87",
+        detail: `ML-DSA-44 updated '${envItem.label}' instant cap → ${newCapXlm} XLM`,
+        txHash: res.hash,
+        meta: `${res.signatureBytes.toLocaleString("en-US")} B ML-DSA-44 sig`,
+      });
+      await refreshChainState(vault.id, vault.owner);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyLabel(null);
+    }
+  }
+
+  async function handlePqPanicFreezeVault() {
+    if (!vault || !pqSecretHex) return;
+    setErrorMsg(null);
+    setBusyLabel(
+      "Signing proactive PANIC freeze with ML-DSA-44 (2,420 B) & locking vault on-chain..."
+    );
+    try {
+      const submitter = getGuardianSubmitterSigner();
+      const res = await pqEmergencyFreezeVaultOnChain(
+        submitter,
+        vault.id,
+        vault.pqNonce,
+        pqSecretHex
+      );
+      pushAudit({
+        action: "pq_emergency_freeze_vault",
+        capTag: "CAP-87",
+        detail: `Proactive ML-DSA-44 panic freeze locked Vault #${vault.id} on-chain`,
+        txHash: res.hash,
+        meta: `${res.signatureBytes.toLocaleString("en-US")} B ML-DSA-44 sig`,
+      });
+      await refreshChainState(vault.id, vault.owner);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyLabel(null);
+    }
+  }
+
+  async function handleTestForgedSignature() {
+    if (!vault || !pqSecretHex) return;
+    setErrorMsg(null);
+    setBusyLabel(
+      "Flipping 1 bit in ML-DSA-44 signature & simulating against live Stellar Protocol 30 RPC..."
+    );
+    try {
+      const proof = await testForgedMlDsaSignatureOnChain(
+        vault.owner,
+        vault.id,
+        vault.pqNonce,
+        pqSecretHex
+      );
+      setForgedProof(proof);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
@@ -498,7 +578,7 @@ export function VaultConsole() {
         capTag: "CAP-87",
         detail: `ML-DSA-44 verified on-chain: Withdrawal #${w.id} cancelled, ${formatXlm(w.amountStroops)} XLM refunded, vault FROZEN`,
         txHash: res.hash,
-        meta: `${res.signatureBytes.toLocaleString()} B ML-DSA-44 sig`,
+        meta: `${res.signatureBytes.toLocaleString("en-US")} B ML-DSA-44 sig`,
       });
       await refreshChainState(vault.id, vault.owner);
     } catch (err) {
@@ -526,7 +606,7 @@ export function VaultConsole() {
         capTag: "CAP-87",
         detail: `ML-DSA-44 verified on-chain: fast-approved Withdrawal #${w.id} (${formatXlm(w.amountStroops)} XLM)`,
         txHash: res.hash,
-        meta: `${res.signatureBytes.toLocaleString()} B ML-DSA-44 sig`,
+        meta: `${res.signatureBytes.toLocaleString("en-US")} B ML-DSA-44 sig`,
       });
       await refreshChainState(vault.id, vault.owner);
     } catch (err) {
@@ -581,7 +661,7 @@ export function VaultConsole() {
         capTag: "CAP-87",
         detail: `ML-DSA-44 verified on-chain: rotated owner → ${shortenAddress(newOwner)} & unfroze vault`,
         txHash: res.hash,
-        meta: `${res.signatureBytes.toLocaleString()} B ML-DSA-44 sig`,
+        meta: `${res.signatureBytes.toLocaleString("en-US")} B ML-DSA-44 sig`,
       });
       await refreshChainState(vault.id, newOwner);
     } catch (err) {
@@ -589,6 +669,58 @@ export function VaultConsole() {
     } finally {
       setBusyLabel(null);
     }
+  }
+
+  function handleExportAuditJson() {
+    if (!vault) return;
+    const payload = {
+      exportedAt: new Date().toISOString(),
+      network: "Stellar Testnet (Protocol 30 Bell)",
+      contractId: CONTRACT_ID,
+      vault: {
+        id: vault.id,
+        owner: vault.owner,
+        token: vault.token,
+        frozen: vault.frozen,
+        timelockSecs: vault.timelockSecs,
+        pqNonce: vault.pqNonce,
+        pqAlgorithm: "ML-DSA-44 (NIST FIPS 204 / CAP-87)",
+        pqDomainContext: PQ_CONTEXT_LABEL,
+        pqPublicKeyHex: vault.pqPublicKeyHex,
+      },
+      envelopes: envelopes.map((e) => ({
+        id: e.id,
+        label: e.label,
+        muxedWAddress: e.muxedWAddress,
+        balanceXlm: formatXlm(e.balanceStroops),
+        spendLimitXlm: formatXlm(e.spendLimitStroops),
+        totalSpentXlm: formatXlm(e.totalSpentStroops),
+      })),
+      withdrawals: withdrawals.map((w) => ({
+        id: w.id,
+        envelopeId: w.envelopeId,
+        to: w.to,
+        amountXlm: formatXlm(w.amountStroops),
+        status: w.status,
+        unlockAt: w.unlockAt,
+      })),
+      transactions: audits.map((a) => ({
+        action: a.action,
+        capTag: a.capTag,
+        detail: a.detail,
+        txHash: a.txHash,
+        explorerUrl: stellarExpertTxUrl(a.txHash),
+      })),
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], {
+      type: "application/json",
+    });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `quantum-vault-${vault.id}-audit.json`;
+    link.click();
+    URL.revokeObjectURL(url);
   }
 
   const totalBalanceStroops = useMemo(
@@ -601,8 +733,9 @@ export function VaultConsole() {
     [withdrawals]
   );
 
-  // Walkthrough completion flags
-  const stepDoneDeposit = envelopes.some((e) => e.balanceStroops > BigInt(0) || e.totalSpentStroops > BigInt(0));
+  const stepDoneDeposit = envelopes.some(
+    (e) => e.balanceStroops > BigInt(0) || e.totalSpentStroops > BigInt(0)
+  );
   const stepDoneInstant = envelopes.some((e) => e.totalSpentStroops > BigInt(0));
   const stepDoneAttack = withdrawals.length > 0;
   const stepDonePqFreeze = withdrawals.some((w) => w.status === "CancelledByPq");
@@ -624,7 +757,7 @@ export function VaultConsole() {
                 QuantumVault
               </span>
               <span className="hidden rounded border border-white/[0.08] bg-[#111114] px-2 py-0.5 font-mono text-[11px] text-zinc-400 sm:inline-block">
-                Stellar Protocol 30 · Bell
+                Protocol 30 · Bell · v0.2
               </span>
             </div>
           </div>
@@ -706,13 +839,13 @@ export function VaultConsole() {
               </h1>
 
               <p className="mt-6 max-w-2xl text-base leading-relaxed text-zinc-400 sm:text-lg">
-                Split one Soroban treasury into isolated budget envelopes using
-                CAP-84 <code className="font-mono text-zinc-200">W...</code>{" "}
+                Partition one Soroban treasury into isolated budget envelopes
+                using CAP-84 <code className="font-mono text-zinc-200">W...</code>{" "}
                 muxed contract addresses. Routine payments settle instantly;
-                anomalous drains hit a timelock where a NIST FIPS 204{" "}
+                anomalous drains hit an on-chain timelock where a NIST FIPS 204{" "}
                 <code className="font-mono text-zinc-200">ML-DSA-44</code>{" "}
-                post-quantum key cancels the theft and rotates ownership
-                natively on-chain.
+                post-quantum guardian cancels theft, updates spend caps, and
+                rotates ownership natively on-chain.
               </p>
 
               <div className="mt-8 flex flex-wrap items-center gap-3">
@@ -735,23 +868,36 @@ export function VaultConsole() {
                   <Wallet className="h-4 w-4 text-zinc-400" strokeWidth={1.5} />
                   <span>Connect Freighter / Varial</span>
                 </button>
+              </div>
 
+              {/* Inspect Any Live Vault ID */}
+              <div className="mt-6 flex flex-wrap items-center gap-2.5 rounded-xl border border-white/[0.08] bg-[#111114] p-3 sm:w-fit">
+                <span className="pl-1 font-mono text-xs text-zinc-400">
+                  Inspect Live Vault #
+                </span>
+                <input
+                  type="number"
+                  min={1}
+                  value={inspectIdInput}
+                  onChange={(e) => setInspectIdInput(e.target.value)}
+                  className="w-16 rounded-md border border-white/[0.1] bg-[#09090B] px-2.5 py-1 font-mono text-xs tabular-nums text-zinc-100 focus:border-zinc-400 focus:outline-none"
+                />
                 <button
                   type="button"
-                  onClick={handleInspectVerifiedVault}
+                  onClick={() => handleInspectVault()}
                   disabled={Boolean(busyLabel)}
-                  className="inline-flex items-center gap-2 rounded-lg border border-white/[0.08] px-4 py-3 text-sm text-zinc-400 transition-colors hover:border-white/[0.18] hover:text-zinc-100 disabled:opacity-50"
+                  className="inline-flex items-center gap-1.5 rounded-md border border-white/[0.1] bg-[#18181B] px-3 py-1 font-mono text-xs text-zinc-200 hover:border-white/[0.22] disabled:opacity-50"
                 >
-                  <Eye className="h-4 w-4" strokeWidth={1.5} />
-                  <span>Inspect Live Vault #1</span>
+                  <Eye className="h-3.5 w-3.5" strokeWidth={1.5} />
+                  <span>Inspect On-Chain</span>
                 </button>
               </div>
 
               <p className="mt-5 font-mono text-xs text-zinc-500">
-                1-Click Sandbox automatically funds real Testnet keys via
+                1-Click Sandbox automatically funds 3 real Testnet accounts via
                 Friendbot, generates a live 1,312-byte ML-DSA-44 guardian key in
-                your browser, and runs real on-chain transactions — zero browser
-                extension needed.
+                your browser, and executes real on-chain transactions — zero
+                extension required.
               </p>
             </div>
 
@@ -764,7 +910,7 @@ export function VaultConsole() {
                     <span>protocol30.defense_layers</span>
                   </div>
                   <span className="font-mono text-[11px] text-emerald-500">
-                    BELL · LIVE
+                    BELL · 16 FNS
                   </span>
                 </div>
 
@@ -779,7 +925,7 @@ export function VaultConsole() {
                       </span>
                     </div>
                     <p className="mt-1.5 text-xs leading-relaxed text-zinc-400">
-                      One contract issues unlimited deterministic{" "}
+                      One contract issues deterministic{" "}
                       <code className="font-mono text-zinc-300">W...</code>{" "}
                       deposit addresses routed natively via{" "}
                       <code className="font-mono text-zinc-300">
@@ -792,15 +938,19 @@ export function VaultConsole() {
                   <div className="py-4">
                     <div className="flex items-center justify-between">
                       <span className="font-mono text-xs text-zinc-200">
-                        02 / Instant Cap + Timelock Queue
+                        02 / PQ-Locked Caps + Timelock Queue
                       </span>
                       <span className="rounded bg-[#18181B] px-2 py-0.5 font-mono text-[11px] text-zinc-400">
-                        Enforced on-chain
+                        Hot key cannot raise cap
                       </span>
                     </div>
                     <p className="mt-1.5 text-xs leading-relaxed text-zinc-400">
-                      Spends within an envelope cap settle immediately. Any
-                      drain above the cap is intercepted into a countdown queue.
+                      Spends above an envelope cap hit a countdown timelock. Only
+                      the ML-DSA-44 guardian can modify caps via{" "}
+                      <code className="font-mono text-zinc-300">
+                        pq_update_limit
+                      </code>
+                      .
                     </p>
                   </div>
 
@@ -814,8 +964,8 @@ export function VaultConsole() {
                       </span>
                     </div>
                     <p className="mt-1.5 text-xs leading-relaxed text-zinc-400">
-                      Permissionless emergency freeze, withdrawal cancellation,
-                      and hot-key rotation verified natively by{" "}
+                      Emergency cancellation, proactive panic freeze, and
+                      owner/guardian rotation verified natively by{" "}
                       <code className="font-mono text-zinc-300">
                         env.crypto().ml_dsa_44_verify
                       </code>
@@ -825,7 +975,7 @@ export function VaultConsole() {
                 </div>
 
                 <div className="border-t border-white/[0.08] bg-[#0D0D10] px-5 py-3 font-mono text-[11px] text-zinc-500">
-                  Contract: {CONTRACT_ID}
+                  Contract v0.2: {CONTRACT_ID}
                 </div>
               </div>
             </aside>
@@ -844,7 +994,7 @@ export function VaultConsole() {
                     ? "1-Click Live Testnet Sandbox"
                     : mode === "freighter"
                       ? "Freighter / Varial Testnet"
-                      : "Read-Only Inspector (Vault #1)"}
+                      : `Read-Only Inspector (Vault #${vault.id})`}
                 </span>
               </div>
               <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
@@ -958,10 +1108,10 @@ export function VaultConsole() {
                       Vault Frozen by ML-DSA-44 Post-Quantum Guardian
                     </h2>
                     <p className="mt-1 text-xs leading-relaxed text-red-200/80">
-                      All hot-key operations are permanently blocked on-chain.
-                      Sign a recovery rotation with your ML-DSA-44 key (nonce #
-                      {vault.pqNonce}) to move ownership to your safe recovery
-                      wallet and resume operations.
+                      All hot-key operations are blocked on-chain. Sign a
+                      recovery rotation with your ML-DSA-44 key (nonce #
+                      {vault.pqNonce}) to transfer ownership to your safe
+                      recovery wallet and resume operations.
                     </p>
                   </div>
                 </div>
@@ -1074,6 +1224,11 @@ export function VaultConsole() {
                         );
                         const canInstant = balXlm >= instantAmt;
                         const canAttack = balXlm > capXlm && attackAmt > capXlm;
+                        const isDecoded = decodedEnvId === envItem.id;
+                        const isCustomOpen = customEnvId === envItem.id;
+                        const decoded = isDecoded
+                          ? decodeMuxedContractAddress(envItem.muxedWAddress)
+                          : null;
 
                         return (
                           <div
@@ -1090,7 +1245,7 @@ export function VaultConsole() {
                                     {envItem.label}
                                   </h3>
                                 </div>
-                                <div className="mt-1.5 flex items-center gap-2">
+                                <div className="mt-1.5 flex flex-wrap items-center gap-2">
                                   <span className="font-mono text-xs text-zinc-400">
                                     {shortenAddress(envItem.muxedWAddress, 12, 8)}
                                   </span>
@@ -1116,6 +1271,18 @@ export function VaultConsole() {
                                       </>
                                     )}
                                   </button>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setDecodedEnvId(
+                                        isDecoded ? null : envItem.id
+                                      )
+                                    }
+                                    className="inline-flex items-center gap-1 rounded border border-white/[0.08] bg-[#18181B] px-1.5 py-0.5 font-mono text-[10px] text-zinc-400 hover:border-white/[0.18] hover:text-zinc-200"
+                                  >
+                                    <Binary className="h-3 w-3" />
+                                    <span>{isDecoded ? "Hide" : "Decode W..."}</span>
+                                  </button>
                                 </div>
                               </div>
 
@@ -1130,6 +1297,31 @@ export function VaultConsole() {
                                 </p>
                               </div>
                             </div>
+
+                            {/* Live CAP-84 W... StrKey Decoder */}
+                            {decoded && (
+                              <div className="mt-3 rounded-md border border-white/[0.08] bg-[#0B0B0E] p-3 font-mono text-[11px]">
+                                <p className="text-[10px] uppercase tracking-wider text-zinc-500">
+                                  CAP-84 Muxed Contract StrKey Breakdown
+                                </p>
+                                <div className="mt-1.5 space-y-1 text-zinc-300">
+                                  <div className="break-all">
+                                    <span className="text-zinc-500">W-Address: </span>
+                                    {envItem.muxedWAddress}
+                                  </div>
+                                  <div className="break-all">
+                                    <span className="text-zinc-500">Contract (C...): </span>
+                                    {decoded.contractId}
+                                  </div>
+                                  <div>
+                                    <span className="text-zinc-500">Muxed u64 ID: </span>
+                                    <span className="text-emerald-400">
+                                      {decoded.envelopeId}
+                                    </span>
+                                  </div>
+                                </div>
+                              </div>
+                            )}
 
                             {!isReadOnly && (
                               <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-white/[0.06] pt-3.5">
@@ -1156,7 +1348,7 @@ export function VaultConsole() {
                                   className="inline-flex items-center gap-1.5 rounded-md border border-white/[0.1] bg-[#18181B] px-3 py-1.5 font-mono text-xs text-zinc-200 transition-colors hover:border-white/[0.2] disabled:opacity-40"
                                 >
                                   <Send className="h-3.5 w-3.5" strokeWidth={1.5} />
-                                  <span>Instant Spend ({instantAmt} XLM)</span>
+                                  <span>Instant ({instantAmt} XLM)</span>
                                 </button>
 
                                 <button
@@ -1176,9 +1368,114 @@ export function VaultConsole() {
                                     strokeWidth={1.5}
                                   />
                                   <span>
-                                    Simulate Hack ({attackAmt > capXlm ? attackAmt : Math.ceil(capXlm * 2)} XLM)
+                                    Simulate Hack (
+                                    {attackAmt > capXlm
+                                      ? attackAmt
+                                      : Math.ceil(capXlm * 2)}{" "}
+                                    XLM)
                                   </span>
                                 </button>
+
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setCustomEnvId(
+                                      isCustomOpen ? null : envItem.id
+                                    )
+                                  }
+                                  className="inline-flex items-center gap-1.5 rounded-md border border-white/[0.08] px-2.5 py-1.5 font-mono text-xs text-zinc-400 hover:border-white/[0.18] hover:text-zinc-100"
+                                >
+                                  <SlidersHorizontal
+                                    className="h-3.5 w-3.5"
+                                    strokeWidth={1.5}
+                                  />
+                                  <span>Custom / Policy</span>
+                                </button>
+                              </div>
+                            )}
+
+                            {/* Custom Spend + Post-Quantum Spend Limit Editor */}
+                            {isCustomOpen && !isReadOnly && (
+                              <div className="mt-3.5 grid grid-cols-1 gap-3 rounded-md border border-white/[0.08] bg-[#0D0D10] p-3.5 sm:grid-cols-2">
+                                <div className="space-y-2">
+                                  <p className="font-mono text-[10px] uppercase tracking-wider text-zinc-400">
+                                    Custom Spend (Hot Key)
+                                  </p>
+                                  <input
+                                    type="text"
+                                    value={customSpendTo}
+                                    onChange={(e) =>
+                                      setCustomSpendTo(e.target.value)
+                                    }
+                                    placeholder="Recipient G... address"
+                                    className="w-full rounded border border-white/[0.1] bg-[#09090B] px-2.5 py-1.5 font-mono text-xs text-zinc-200 focus:border-zinc-400 focus:outline-none"
+                                  />
+                                  <div className="flex gap-2">
+                                    <input
+                                      type="number"
+                                      min="1"
+                                      value={customSpendAmount}
+                                      onChange={(e) =>
+                                        setCustomSpendAmount(e.target.value)
+                                      }
+                                      placeholder="XLM"
+                                      className="w-24 rounded border border-white/[0.1] bg-[#09090B] px-2.5 py-1.5 font-mono text-xs tabular-nums text-zinc-200 focus:border-zinc-400 focus:outline-none"
+                                    />
+                                    <button
+                                      type="button"
+                                      disabled={
+                                        Boolean(busyLabel) || vault.frozen
+                                      }
+                                      onClick={() =>
+                                        handleSpend(
+                                          envItem,
+                                          parseFloat(customSpendAmount),
+                                          parseFloat(customSpendAmount) > capXlm,
+                                          customSpendTo
+                                        )
+                                      }
+                                      className="flex-1 rounded bg-zinc-100 px-3 py-1.5 font-mono text-xs font-medium text-zinc-950 hover:bg-white disabled:opacity-40"
+                                    >
+                                      Send XLM
+                                    </button>
+                                  </div>
+                                </div>
+
+                                {pqSecretHex && (
+                                  <div className="space-y-2 border-t border-white/[0.06] pt-3 sm:border-l sm:border-t-0 sm:pl-3 sm:pt-0">
+                                    <p className="font-mono text-[10px] uppercase tracking-wider text-emerald-400">
+                                      Update Instant Cap (ML-DSA-44 Only)
+                                    </p>
+                                    <p className="text-[11px] text-zinc-500">
+                                      Hot key cannot change caps — requires
+                                      CAP-87 post-quantum signature.
+                                    </p>
+                                    <div className="flex gap-2">
+                                      <input
+                                        type="number"
+                                        min="1"
+                                        value={customNewCap}
+                                        onChange={(e) =>
+                                          setCustomNewCap(e.target.value)
+                                        }
+                                        className="w-24 rounded border border-white/[0.1] bg-[#09090B] px-2.5 py-1.5 font-mono text-xs tabular-nums text-zinc-200 focus:border-zinc-400 focus:outline-none"
+                                      />
+                                      <button
+                                        type="button"
+                                        disabled={Boolean(busyLabel)}
+                                        onClick={() =>
+                                          handlePqUpdateLimit(
+                                            envItem,
+                                            parseFloat(customNewCap)
+                                          )
+                                        }
+                                        className="flex-1 rounded border border-emerald-500/35 bg-emerald-950/30 px-3 py-1.5 font-mono text-xs text-emerald-200 hover:border-emerald-400/60 disabled:opacity-40"
+                                      >
+                                        Sign ML-DSA Cap
+                                      </button>
+                                    </div>
+                                  </div>
+                                )}
                               </div>
                             )}
                           </div>
@@ -1215,9 +1512,14 @@ export function VaultConsole() {
                       </p>
                     ) : (
                       withdrawals.map((w) => {
-                        const remaining = Math.max(0, w.unlockAt - nowSecs);
+                        const remaining =
+                          nowSecs > 0 ? Math.max(0, w.unlockAt - nowSecs) : 0;
                         const isPending = w.status === "Pending";
-                        const canExec = isPending && remaining === 0 && !vault.frozen;
+                        const canExec =
+                          isPending &&
+                          nowSecs > 0 &&
+                          remaining === 0 &&
+                          !vault.frozen;
 
                         return (
                           <div
@@ -1261,7 +1563,7 @@ export function VaultConsole() {
                                 <p className="font-mono text-lg font-semibold tabular-nums text-zinc-100">
                                   {formatXlm(w.amountStroops)} XLM
                                 </p>
-                                {isPending && (
+                                {isPending && nowSecs > 0 && (
                                   <p className="font-mono text-xs tabular-nums text-amber-300">
                                     {remaining > 0
                                       ? `Unlocks in ${formatCountdown(remaining)}`
@@ -1325,9 +1627,9 @@ export function VaultConsole() {
                 </section>
               </div>
 
-              {/* RIGHT COLUMN: On-Chain Audit Feed + PQ Key Inspector */}
+              {/* RIGHT COLUMN: PQ Guardian Proof Lab + On-Chain Audit Feed */}
               <div className="space-y-6 lg:col-span-5">
-                {/* Post-Quantum Key Inspector */}
+                {/* Post-Quantum Guardian + Live Forged-Signature Proof Lab */}
                 <section className="rounded-xl border border-white/[0.08] bg-[#111114] p-5">
                   <div className="flex items-center justify-between border-b border-white/[0.06] pb-3.5">
                     <div className="flex items-center gap-2">
@@ -1354,7 +1656,7 @@ export function VaultConsole() {
                     <div className="flex items-center justify-between">
                       <dt className="text-zinc-500">Public Key Size</dt>
                       <dd className="tabular-nums text-zinc-200">
-                        {vault.pqPublicKeyBytes.toLocaleString()} bytes
+                        {vault.pqPublicKeyBytes.toLocaleString("en-US")} bytes
                       </dd>
                     </div>
                     <div className="flex items-center justify-between">
@@ -1382,9 +1684,57 @@ export function VaultConsole() {
                       {vault.pqPublicKeyHex.slice(-24)}
                     </p>
                   </div>
+
+                  {/* Interactive Cryptographic Proof Lab */}
+                  {!isReadOnly && pqSecretHex && (
+                    <div className="mt-4 space-y-2.5 border-t border-white/[0.06] pt-4">
+                      <div className="flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          disabled={Boolean(busyLabel)}
+                          onClick={handleTestForgedSignature}
+                          className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-md border border-white/[0.12] bg-[#18181B] px-3 py-2 font-mono text-xs text-zinc-200 transition-colors hover:border-white/[0.24] disabled:opacity-40"
+                        >
+                          <ShieldAlert
+                            className="h-3.5 w-3.5 text-amber-400"
+                            strokeWidth={1.5}
+                          />
+                          <span>Test Forged ML-DSA Sig</span>
+                        </button>
+
+                        {!vault.frozen && (
+                          <button
+                            type="button"
+                            disabled={Boolean(busyLabel)}
+                            onClick={handlePqPanicFreezeVault}
+                            className="inline-flex items-center justify-center gap-1.5 rounded-md border border-red-500/35 bg-red-950/30 px-3 py-2 font-mono text-xs text-red-200 transition-colors hover:border-red-400/60 disabled:opacity-40"
+                          >
+                            <Lock className="h-3.5 w-3.5" strokeWidth={1.5} />
+                            <span>Panic Freeze</span>
+                          </button>
+                        )}
+                      </div>
+
+                      {forgedProof && (
+                        <div className="rounded-lg border border-emerald-500/30 bg-emerald-950/20 p-3 font-mono text-[11px]">
+                          <div className="flex items-center justify-between text-emerald-300">
+                            <span className="font-semibold">
+                              {forgedProof.rejected
+                                ? "VERIFIED: 1-bit forgery rejected by Stellar Protocol 30"
+                                : "Unexpected acceptance"}
+                            </span>
+                            <span>{forgedProof.flippedByteHex}</span>
+                          </div>
+                          <p className="mt-1.5 break-all text-[10px] leading-relaxed text-zinc-400">
+                            RPC Host Trap: {forgedProof.rpcError.slice(0, 220)}
+                          </p>
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </section>
 
-                {/* Live On-Chain Audit Feed */}
+                {/* Live On-Chain Audit Feed + JSON Export */}
                 <section className="rounded-xl border border-white/[0.08] bg-[#111114] p-5">
                   <div className="flex items-center justify-between border-b border-white/[0.06] pb-3.5">
                     <div className="flex items-center gap-2">
@@ -1396,9 +1746,20 @@ export function VaultConsole() {
                         On-Chain Verification Feed
                       </h2>
                     </div>
-                    <span className="font-mono text-[11px] tabular-nums text-zinc-500">
-                      {audits.length} txs
-                    </span>
+                    <div className="flex items-center gap-2">
+                      <span className="font-mono text-[11px] tabular-nums text-zinc-500">
+                        {audits.length} txs
+                      </span>
+                      <button
+                        type="button"
+                        onClick={handleExportAuditJson}
+                        title="Export verifiable compliance audit report (JSON)"
+                        className="inline-flex items-center gap-1 rounded border border-white/[0.1] bg-[#18181B] px-2 py-1 font-mono text-[10px] text-zinc-300 hover:border-white/[0.22] hover:text-white"
+                      >
+                        <Download className="h-3 w-3" strokeWidth={1.5} />
+                        <span>Export JSON</span>
+                      </button>
+                    </div>
                   </div>
 
                   <div className="mt-4 max-h-[460px] space-y-2.5 overflow-y-auto pr-1">

@@ -231,3 +231,107 @@ fn test_deposit_muxed_rejects_wrong_destination_or_missing_id() {
         Err(Ok(VaultError::InvalidDestination))
     );
 }
+
+fn make_limit_msg(vault_id: u64, envelope_id: u64, new_limit: i128, nonce: u64) -> std::vec::Vec<u8> {
+    let mut out = std::vec::Vec::new();
+    out.extend_from_slice(b"LIMIT:");
+    out.extend_from_slice(&vault_id.to_be_bytes());
+    out.extend_from_slice(&envelope_id.to_be_bytes());
+    out.extend_from_slice(&new_limit.to_be_bytes());
+    out.extend_from_slice(&nonce.to_be_bytes());
+    out
+}
+
+fn make_panic_msg(vault_id: u64, nonce: u64) -> std::vec::Vec<u8> {
+    let mut out = std::vec::Vec::new();
+    out.extend_from_slice(b"PANIC:");
+    out.extend_from_slice(&vault_id.to_be_bytes());
+    out.extend_from_slice(&nonce.to_be_bytes());
+    out
+}
+
+#[test]
+fn test_pq_update_limit_enforces_new_policy() {
+    let (env, contract_id, client, token_id, _tc, _sac, owner, vendor) = setup_env();
+    let (sk, pk) = setup_pq_keys(&env);
+
+    let vault_id = client.create_vault(&owner, &token_id, &pk, &60);
+    let env_id = client.create_envelope(&vault_id, &String::from_str(&env, "API Costs"), &100);
+    client.deposit_muxed(&owner, &MuxedAddress::new(contract_id, env_id), &1_000);
+
+    // Raise instant spend limit from 100 -> 350 via ML-DSA-44 signature
+    let msg = make_limit_msg(vault_id, env_id, 350, 0);
+    let sig = sign_pq(&env, &sk, &msg);
+    let updated = client.pq_update_limit(&vault_id, &env_id, &350, &sig);
+    assert_eq!(updated.spend_limit, 350);
+    assert_eq!(client.get_vault(&vault_id).pq_nonce, 1);
+
+    // 300 now settles immediately instead of queueing!
+    assert_eq!(client.spend(&env_id, &vendor, &300), SpendResult::Instant(300));
+}
+
+#[test]
+fn test_pq_proactive_panic_freeze() {
+    let (env, contract_id, client, token_id, _tc, _sac, owner, attacker) = setup_env();
+    let (sk, pk) = setup_pq_keys(&env);
+
+    let vault_id = client.create_vault(&owner, &token_id, &pk, &60);
+    let env_id = client.create_envelope(&vault_id, &String::from_str(&env, "Hot Ops"), &500);
+    client.deposit_muxed(&owner, &MuxedAddress::new(contract_id, env_id), &1_000);
+
+    // Proactive freeze BEFORE any withdrawal is queued
+    let panic_msg = make_panic_msg(vault_id, 0);
+    let panic_sig = sign_pq(&env, &sk, &panic_msg);
+    let frozen_vault = client.pq_emergency_freeze_vault(&vault_id, &panic_sig);
+    assert!(frozen_vault.frozen);
+    assert_eq!(frozen_vault.pq_nonce, 1);
+
+    // Even a small instant spend is now completely blocked
+    assert_eq!(
+        client.try_spend(&env_id, &attacker, &10),
+        Err(Ok(VaultError::VaultFrozen))
+    );
+}
+
+#[test]
+fn test_pq_guardian_key_rotation() {
+    let (env, _contract_id, client, token_id, _tc, _sac, owner, _other) = setup_env();
+    let (sk1, pk1) = setup_pq_keys(&env);
+    let (sk2, pk2) = setup_pq_keys(&env);
+
+    let vault_id = client.create_vault(&owner, &token_id, &pk1, &60);
+
+    // Authorize rotating guardian key pk1 -> pk2 using sk1
+    let pk2_hash = env.crypto().sha256(&soroban_sdk::Bytes::from_slice(&env, &pk2.to_array()));
+    let mut rot_msg = std::vec::Vec::new();
+    rot_msg.extend_from_slice(b"GUARDIAN:");
+    rot_msg.extend_from_slice(&vault_id.to_be_bytes());
+    rot_msg.extend_from_slice(&0u64.to_be_bytes());
+    rot_msg.extend_from_slice(&pk2_hash.to_array());
+
+    let rot_sig = sign_pq(&env, &sk1, &rot_msg);
+    let updated_vault = client.pq_rotate_guardian(&vault_id, &pk2, &rot_sig);
+    assert_eq!(updated_vault.pq_public_key, pk2);
+    assert_eq!(updated_vault.pq_nonce, 1);
+
+    // Confirm new guardian sk2 works for panic freeze at nonce 1
+    let panic_msg = make_panic_msg(vault_id, 1);
+    let panic_sig2 = sign_pq(&env, &sk2, &panic_msg);
+    assert!(client.pq_emergency_freeze_vault(&vault_id, &panic_sig2).frozen);
+}
+
+#[test]
+#[should_panic]
+fn test_ml_dsa_replay_attack_panics() {
+    let (env, _contract_id, client, token_id, _tc, _sac, owner, _other) = setup_env();
+    let (sk, pk) = setup_pq_keys(&env);
+
+    let vault_id = client.create_vault(&owner, &token_id, &pk, &60);
+    let panic_msg = make_panic_msg(vault_id, 0);
+    let panic_sig = sign_pq(&env, &sk, &panic_msg);
+
+    // First use succeeds (nonce 0 -> 1)
+    client.pq_emergency_freeze_vault(&vault_id, &panic_sig);
+    // Replaying the exact same valid ML-DSA-44 signature MUST panic!
+    client.pq_emergency_freeze_vault(&vault_id, &panic_sig);
+}

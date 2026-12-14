@@ -1,0 +1,16 @@
+{
+  "name": "@quantum-vault/sdk",
+  "version": "0.2.0",
+  "description": "Reusable Protocol 30 Stellar SDK for QuantumVault CAP-84 W... muxed envelopes and CAP-87 NIST FIPS 204 ML-DSA-44 post-quantum signing.",
+  "type": "module",
+  "main": "./index.mjs",
+  "types": "./index.d.ts",
+  "license": "MIT",
+  "scripts": {
+    "test": "node --test test.mjs"
+  },
+  "dependencies": {
+    "@noble/post-quantum": "^0.5.4",
+    "@stellar/stellar-sdk": "^17.4.0"
+  }
+}

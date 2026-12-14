@@ -14,7 +14,7 @@ import { ml_dsa44 } from "@noble/post-quantum/ml-dsa.js";
 const RPC_URL = "https://soroban-testnet.stellar.org";
 const CONTRACT_ID =
   process.env.QUANTUM_VAULT_CONTRACT_ID ||
-  "CAQ7S33V43NEZYG6ZW24NZKIW7PMZPGWTF5TSBKUVZYBEWITXKYUY4VN";
+  "CAZNS5YB7LZ4KV43UVOE3L2432GO43Q3W576LG5RXWWH2IAFFJPTEBFH";
 const XLM_SAC_TESTNET =
   "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC";
 const PQ_CONTEXT = new TextEncoder().encode("quantum-vault:v1:testnet");
@@ -23,32 +23,58 @@ const STROOPS = 10_000_000n;
 const server = new rpc.Server(RPC_URL);
 const contract = new Contract(CONTRACT_ID);
 
+function u64BE(val) {
+  const b = Buffer.alloc(8);
+  b.writeBigUInt64BE(BigInt(val));
+  return b;
+}
+
+function i128BE(val) {
+  const v = BigInt(val);
+  const b = Buffer.alloc(16);
+  b.writeBigUInt64BE(v >> 64n, 0);
+  b.writeBigUInt64BE(v & 0xffffffffffffffffn, 8);
+  return b;
+}
+
 function encodeMuxedContractAddress(contractId, envelopeId) {
   const rawContract = StrKey.decodeContract(contractId);
-  const idBuf = Buffer.alloc(8);
-  idBuf.writeBigUInt64BE(BigInt(envelopeId));
-  return StrKey.encodeMuxedContract(Buffer.concat([rawContract, idBuf]));
+  return StrKey.encodeMuxedContract(Buffer.concat([rawContract, u64BE(envelopeId)]));
 }
 
 function buildActionMessage(prefix, vaultId, targetId, nonce) {
-  const prefixBuf = Buffer.from(prefix, "utf8");
-  const vBuf = Buffer.alloc(8);
-  vBuf.writeBigUInt64BE(BigInt(vaultId));
-  const tBuf = Buffer.alloc(8);
-  tBuf.writeBigUInt64BE(BigInt(targetId));
-  const nBuf = Buffer.alloc(8);
-  nBuf.writeBigUInt64BE(BigInt(nonce));
-  return new Uint8Array(Buffer.concat([prefixBuf, vBuf, tBuf, nBuf]));
+  return new Uint8Array(
+    Buffer.concat([Buffer.from(prefix, "utf8"), u64BE(vaultId), u64BE(targetId), u64BE(nonce)])
+  );
 }
 
 function buildRotateMessage(vaultId, nonce, newOwnerStrkey) {
-  const prefixBuf = Buffer.from("ROTATE:", "utf8");
-  const vBuf = Buffer.alloc(8);
-  vBuf.writeBigUInt64BE(BigInt(vaultId));
-  const nBuf = Buffer.alloc(8);
-  nBuf.writeBigUInt64BE(BigInt(nonce));
-  const ownerBuf = Buffer.from(newOwnerStrkey, "utf8");
-  return new Uint8Array(Buffer.concat([prefixBuf, vBuf, nBuf, ownerBuf]));
+  return new Uint8Array(
+    Buffer.concat([
+      Buffer.from("ROTATE:", "utf8"),
+      u64BE(vaultId),
+      u64BE(nonce),
+      Buffer.from(newOwnerStrkey, "utf8"),
+    ])
+  );
+}
+
+function buildLimitMessage(vaultId, envelopeId, newLimit, nonce) {
+  return new Uint8Array(
+    Buffer.concat([
+      Buffer.from("LIMIT:", "utf8"),
+      u64BE(vaultId),
+      u64BE(envelopeId),
+      i128BE(newLimit),
+      u64BE(nonce),
+    ])
+  );
+}
+
+function buildPanicMessage(vaultId, nonce) {
+  return new Uint8Array(
+    Buffer.concat([Buffer.from("PANIC:", "utf8"), u64BE(vaultId), u64BE(nonce)])
+  );
 }
 
 async function fundTestnetAccount(publicKey) {
@@ -97,30 +123,20 @@ async function invokeContract(signer, method, args) {
 }
 
 async function main() {
-  console.log("=== QuantumVault Live Protocol 30 Testnet E2E Verification ===");
+  console.log("=== QuantumVault v0.2 Live Protocol 30 Testnet E2E Verification ===");
   console.log("Contract ID:", CONTRACT_ID);
 
-  // 1. Fund fresh hot owner, attacker, and recovery accounts via Friendbot
   const owner = Keypair.random();
   const recipient = Keypair.random();
   const recoveryOwner = Keypair.random();
-  console.log("Funding fresh Testnet accounts via Friendbot...");
   await Promise.all([
     fundTestnetAccount(owner.publicKey()),
     fundTestnetAccount(recipient.publicKey()),
     fundTestnetAccount(recoveryOwner.publicKey()),
   ]);
-  console.log("  Hot Owner:     ", owner.publicKey());
-  console.log("  Recipient:     ", recipient.publicKey());
-  console.log("  Recovery Owner:", recoveryOwner.publicKey());
 
-  // 2. Generate real NIST FIPS 204 ML-DSA-44 keypair
   const pqKeys = ml_dsa44.keygen();
-  console.log(
-    `Generated ML-DSA-44 Guardian Keypair (pk=${pqKeys.publicKey.length}B, sk=${pqKeys.secretKey.length}B)`
-  );
 
-  // 3. Create Vault on-chain
   const tx1 = await invokeContract(owner, "create_vault", [
     new Address(owner.publicKey()).toScVal(),
     new Address(XLM_SAC_TESTNET).toScVal(),
@@ -128,10 +144,8 @@ async function main() {
     nativeToScVal(120n, { type: "u64" }),
   ]);
   const vaultId = tx1.result;
-  console.log(`\n[1] create_vault -> vault_id=${vaultId}`);
-  console.log(`    https://stellar.expert/explorer/testnet/tx/${tx1.hash}`);
+  console.log(`[1] create_vault -> vault_id=${vaultId} | tx=${tx1.hash}`);
 
-  // 4. Create Envelope (limit 50 XLM)
   const tx2 = await invokeContract(owner, "create_envelope", [
     nativeToScVal(BigInt(vaultId), { type: "u64" }),
     nativeToScVal("Cloud Infra", { type: "string" }),
@@ -139,74 +153,96 @@ async function main() {
   ]);
   const envelopeId = tx2.result;
   const muxedWAddress = encodeMuxedContractAddress(CONTRACT_ID, envelopeId);
-  console.log(`\n[2] create_envelope -> envelope_id=${envelopeId}`);
-  console.log(`    CAP-84 W... Muxed Address: ${muxedWAddress}`);
-  console.log(`    https://stellar.expert/explorer/testnet/tx/${tx2.hash}`);
+  console.log(`[2] create_envelope -> id=${envelopeId} | W=${muxedWAddress} | tx=${tx2.hash}`);
 
-  // 5. Deposit 200 XLM via CAP-84 W... Muxed Contract Address
   const tx3 = await invokeContract(owner, "deposit_muxed", [
     new Address(owner.publicKey()).toScVal(),
     Address.fromString(muxedWAddress).toScVal(),
-    nativeToScVal(200n * STROOPS, { type: "i128" }),
+    nativeToScVal(250n * STROOPS, { type: "i128" }),
   ]);
-  console.log(
-    `\n[3] deposit_muxed (200 XLM via W... address) -> balance=${Number(tx3.result.balance) / 1e7} XLM`
-  );
-  console.log(`    https://stellar.expert/explorer/testnet/tx/${tx3.hash}`);
+  console.log(`[3] deposit_muxed (250 XLM) -> balance=${Number(tx3.result.balance) / 1e7} XLM | tx=${tx3.hash}`);
 
-  // 6. Instant spend (20 XLM <= 50 XLM limit)
   const tx4 = await invokeContract(owner, "spend", [
     nativeToScVal(BigInt(envelopeId), { type: "u64" }),
     new Address(recipient.publicKey()).toScVal(),
     nativeToScVal(20n * STROOPS, { type: "i128" }),
   ]);
-  console.log(`\n[4] spend (20 XLM <= limit) ->`, tx4.result);
-  console.log(`    https://stellar.expert/explorer/testnet/tx/${tx4.hash}`);
+  console.log(`[4] spend (20 XLM <= 50 cap) -> ${JSON.stringify(tx4.result, (_, v) => typeof v === "bigint" ? v.toString() : v)} | tx=${tx4.hash}`);
 
-  // 7. Simulated hot-key compromise: attempt to drain 150 XLM (> 50 XLM limit)
-  const tx5 = await invokeContract(owner, "spend", [
+  // Update spend cap via ML-DSA-44 (nonce 0 -> 1): raise 50 -> 60 XLM
+  const limMsg = buildLimitMessage(vaultId, envelopeId, 60n * STROOPS, 0);
+  const limSig = ml_dsa44.sign(limMsg, pqKeys.secretKey, { context: PQ_CONTEXT });
+  const tx5 = await invokeContract(recoveryOwner, "pq_update_limit", [
+    nativeToScVal(BigInt(vaultId), { type: "u64" }),
+    nativeToScVal(BigInt(envelopeId), { type: "u64" }),
+    nativeToScVal(60n * STROOPS, { type: "i128" }),
+    nativeToScVal(Buffer.from(limSig), { type: "bytes" }),
+  ]);
+  console.log(`[5] pq_update_limit (CAP-87 ML-DSA-44 nonce=0 -> 60 XLM cap) | tx=${tx5.hash}`);
+
+  // Attack above new 60 XLM cap: 150 XLM intercepted!
+  const tx6 = await invokeContract(owner, "spend", [
     nativeToScVal(BigInt(envelopeId), { type: "u64" }),
     new Address(recipient.publicKey()).toScVal(),
     nativeToScVal(150n * STROOPS, { type: "i128" }),
   ]);
-  const withdrawalId = Array.isArray(tx5.result) ? tx5.result[1] : tx5.result;
-  console.log(
-    `\n[5] spend ATTACK (150 XLM > limit) INTERCEPTED ->`,
-    tx5.result
-  );
-  console.log(`    https://stellar.expert/explorer/testnet/tx/${tx5.hash}`);
+  const withdrawalId = Array.isArray(tx6.result) ? tx6.result[1] : tx6.result;
+  console.log(`[6] spend ATTACK (150 XLM > 60 cap) INTERCEPTED -> withdrawal_id=${withdrawalId} | tx=${tx6.hash}`);
 
-  // 8. CAP-87 Native On-Chain ML-DSA-44 Emergency Freeze & Cancel!
-  const freezeMsg = buildActionMessage("FREEZE:", vaultId, withdrawalId, 0);
-  const freezeSig = ml_dsa44.sign(freezeMsg, pqKeys.secretKey, {
-    context: PQ_CONTEXT,
-  });
-  const tx6 = await invokeContract(recoveryOwner, "pq_freeze_and_cancel", [
+  // Negative proof: 1-bit tampered ML-DSA-44 signature MUST be rejected by Soroban RPC simulation!
+  const freezeMsg = buildActionMessage("FREEZE:", vaultId, withdrawalId, 1);
+  const freezeSig = ml_dsa44.sign(freezeMsg, pqKeys.secretKey, { context: PQ_CONTEXT });
+  const forgedSig = new Uint8Array(freezeSig);
+  forgedSig[0] ^= 0x01;
+  const acct = await server.getAccount(recoveryOwner.publicKey());
+  const badTx = new TransactionBuilder(acct, {
+    fee: "100000",
+    networkPassphrase: Networks.TESTNET,
+  })
+    .addOperation(
+      contract.call(
+        "pq_freeze_and_cancel",
+        nativeToScVal(BigInt(vaultId), { type: "u64" }),
+        nativeToScVal(BigInt(withdrawalId), { type: "u64" }),
+        nativeToScVal(Buffer.from(forgedSig), { type: "bytes" })
+      )
+    )
+    .setTimeout(30)
+    .build();
+  const badSim = await server.simulateTransaction(badTx);
+  if (!rpc.Api.isSimulationError(badSim)) {
+    throw new Error("SECURITY FAILURE: forged ML-DSA-44 signature was NOT rejected!");
+  }
+  console.log(`[6b] NEGATIVE PROOF: 1-bit forged ML-DSA-44 signature REJECTED on-chain by Protocol 30!`);
+
+  // Real CAP-87 Freeze & Cancel (nonce 1 -> 2)
+  const tx7 = await invokeContract(recoveryOwner, "pq_freeze_and_cancel", [
     nativeToScVal(BigInt(vaultId), { type: "u64" }),
     nativeToScVal(BigInt(withdrawalId), { type: "u64" }),
     nativeToScVal(Buffer.from(freezeSig), { type: "bytes" }),
   ]);
-  console.log(
-    `\n[6] pq_freeze_and_cancel (CAP-87 ML-DSA-44 VERIFIED ON-CHAIN!) -> status=${tx6.result.status}`
-  );
-  console.log(`    https://stellar.expert/explorer/testnet/tx/${tx6.hash}`);
+  console.log(`[7] pq_freeze_and_cancel (ML-DSA-44 nonce=1) -> status=${tx7.result.status} | tx=${tx7.hash}`);
 
-  // 9. CAP-87 Post-Quantum Recovery: Unfreeze & Rotate Owner to recoveryOwner!
-  const rotateMsg = buildRotateMessage(vaultId, 1, recoveryOwner.publicKey());
-  const rotateSig = ml_dsa44.sign(rotateMsg, pqKeys.secretKey, {
-    context: PQ_CONTEXT,
-  });
-  const tx7 = await invokeContract(recoveryOwner, "pq_unfreeze_and_rotate", [
+  // Rotate Owner & Unfreeze (nonce 2 -> 3)
+  const rotMsg = buildRotateMessage(vaultId, 2, recoveryOwner.publicKey());
+  const rotSig = ml_dsa44.sign(rotMsg, pqKeys.secretKey, { context: PQ_CONTEXT });
+  const tx8 = await invokeContract(recoveryOwner, "pq_unfreeze_and_rotate", [
     nativeToScVal(BigInt(vaultId), { type: "u64" }),
     new Address(recoveryOwner.publicKey()).toScVal(),
-    nativeToScVal(Buffer.from(rotateSig), { type: "bytes" }),
+    nativeToScVal(Buffer.from(rotSig), { type: "bytes" }),
   ]);
-  console.log(
-    `\n[7] pq_unfreeze_and_rotate (ML-DSA-44 nonce=1) -> new_owner=${tx7.result.owner}, frozen=${tx7.result.frozen}`
-  );
-  console.log(`    https://stellar.expert/explorer/testnet/tx/${tx7.hash}`);
+  console.log(`[8] pq_unfreeze_and_rotate (ML-DSA-44 nonce=2) -> owner=${tx8.result.owner}, frozen=${tx8.result.frozen} | tx=${tx8.hash}`);
 
-  console.log("\n✅ ALL 7 LIVE PROTOCOL 30 TRANSACTIONS PASSED ON STELLAR TESTNET!");
+  // Proactive Panic Freeze (nonce 3 -> 4)
+  const panicMsg = buildPanicMessage(vaultId, 3);
+  const panicSig = ml_dsa44.sign(panicMsg, pqKeys.secretKey, { context: PQ_CONTEXT });
+  const tx9 = await invokeContract(recoveryOwner, "pq_emergency_freeze_vault", [
+    nativeToScVal(BigInt(vaultId), { type: "u64" }),
+    nativeToScVal(Buffer.from(panicSig), { type: "bytes" }),
+  ]);
+  console.log(`[9] pq_emergency_freeze_vault (ML-DSA-44 nonce=3) -> frozen=${tx9.result.frozen} | tx=${tx9.hash}`);
+
+  console.log("\n✅ ALL 9 LIVE v0.2 TRANSACTIONS + FORGED-SIGNATURE PROOF PASSED ON STELLAR TESTNET!");
 }
 
 main().catch((err) => {

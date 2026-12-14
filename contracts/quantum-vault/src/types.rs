@@ -202,3 +202,31 @@ pub struct PqOwnerRotated {
     pub new_owner: Address,
     pub pq_nonce: u64,
 }
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PqLimitUpdated {
+    #[topic]
+    pub vault_id: u64,
+    #[topic]
+    pub envelope_id: u64,
+    pub old_limit: i128,
+    pub new_limit: i128,
+    pub pq_nonce: u64,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PqPanicFrozen {
+    #[topic]
+    pub vault_id: u64,
+    pub pq_nonce: u64,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PqGuardianRotated {
+    #[topic]
+    pub vault_id: u64,
+    pub pq_nonce: u64,
+}

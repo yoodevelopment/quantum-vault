@@ -8,9 +8,9 @@ use soroban_sdk::{
 
 pub use types::{
     DataKey, Envelope, EnvelopeCreated, InstantSpent, MuxedDeposited, PendingWithdrawal,
-    PqFreezeCancelled, PqOwnerRotated, PqWithdrawalApproved, SpendResult, VaultConfig,
-    VaultCreated, VaultError, WithdrawalExecuted, WithdrawalQueued, WithdrawalStatus,
-    MAX_TIMELOCK_SECS, MIN_TIMELOCK_SECS, PQ_CONTEXT,
+    PqFreezeCancelled, PqGuardianRotated, PqLimitUpdated, PqOwnerRotated, PqPanicFrozen,
+    PqWithdrawalApproved, SpendResult, VaultConfig, VaultCreated, VaultError, WithdrawalExecuted,
+    WithdrawalQueued, WithdrawalStatus, MAX_TIMELOCK_SECS, MIN_TIMELOCK_SECS, PQ_CONTEXT,
 };
 
 const LEDGER_TTL_THRESHOLD: u32 = 17_280; // ~1 day
@@ -125,6 +125,45 @@ impl QuantumVaultContract {
         msg.append(&Bytes::from_slice(env, &nonce.to_be_bytes()));
         msg.append(&Bytes::from_slice(env, &strkey_buf));
         Ok(msg)
+    }
+
+    /// Builds deterministic canonical bytes: `b"LIMIT:" || vault_id (BE) || envelope_id (BE) || new_limit (i128 BE) || nonce (BE)`.
+    fn build_limit_message(
+        env: &Env,
+        vault_id: u64,
+        envelope_id: u64,
+        new_limit: i128,
+        nonce: u64,
+    ) -> Bytes {
+        let mut msg = Bytes::from_slice(env, b"LIMIT:");
+        msg.append(&Bytes::from_slice(env, &vault_id.to_be_bytes()));
+        msg.append(&Bytes::from_slice(env, &envelope_id.to_be_bytes()));
+        msg.append(&Bytes::from_slice(env, &new_limit.to_be_bytes()));
+        msg.append(&Bytes::from_slice(env, &nonce.to_be_bytes()));
+        msg
+    }
+
+    /// Builds deterministic canonical bytes: `b"PANIC:" || vault_id (BE) || nonce (BE)`.
+    fn build_panic_message(env: &Env, vault_id: u64, nonce: u64) -> Bytes {
+        let mut msg = Bytes::from_slice(env, b"PANIC:");
+        msg.append(&Bytes::from_slice(env, &vault_id.to_be_bytes()));
+        msg.append(&Bytes::from_slice(env, &nonce.to_be_bytes()));
+        msg
+    }
+
+    /// Builds deterministic canonical bytes: `b"GUARDIAN:" || vault_id (BE) || nonce (BE) || sha256(new_pq_public_key)`.
+    fn build_guardian_rotate_message(
+        env: &Env,
+        vault_id: u64,
+        nonce: u64,
+        new_pq_public_key: &BytesN<1312>,
+    ) -> Bytes {
+        let pk_hash = env.crypto().sha256(&Bytes::from_slice(env, &new_pq_public_key.to_array()));
+        let mut msg = Bytes::from_slice(env, b"GUARDIAN:");
+        msg.append(&Bytes::from_slice(env, &vault_id.to_be_bytes()));
+        msg.append(&Bytes::from_slice(env, &nonce.to_be_bytes()));
+        msg.append(&Bytes::from_slice(env, &pk_hash.to_array()));
+        msg
     }
 
     /// Verifies a NIST FIPS 204 ML-DSA-44 signature natively via Protocol 30 (CAP-87).
@@ -533,6 +572,95 @@ impl QuantumVaultContract {
             vault_id,
             old_owner,
             new_owner,
+            pq_nonce: vault.pq_nonce,
+        }
+        .publish(&env);
+
+        Ok(vault)
+    }
+
+    /// Post-quantum spend policy update (CAP-87 ML-DSA-44):
+    /// Only the ML-DSA-44 guardian can change an envelope's instant spend limit, preventing a compromised hot key from raising its own limit.
+    pub fn pq_update_limit(
+        env: Env,
+        vault_id: u64,
+        envelope_id: u64,
+        new_limit: i128,
+        pq_sig: BytesN<2420>,
+    ) -> Result<Envelope, VaultError> {
+        if new_limit <= 0 {
+            return Err(VaultError::InvalidAmount);
+        }
+        let mut vault = Self::load_vault(&env, vault_id)?;
+        let mut envelope = Self::load_envelope(&env, envelope_id)?;
+        if envelope.vault_id != vault_id {
+            return Err(VaultError::EnvelopeNotFound);
+        }
+
+        let msg = Self::build_limit_message(&env, vault_id, envelope_id, new_limit, vault.pq_nonce);
+        Self::verify_pq_signature(&env, &vault.pq_public_key, &msg, &pq_sig);
+
+        vault.pq_nonce += 1;
+        Self::save_vault(&env, &vault);
+
+        let old_limit = envelope.spend_limit;
+        envelope.spend_limit = new_limit;
+        Self::save_envelope(&env, &envelope);
+
+        PqLimitUpdated {
+            vault_id,
+            envelope_id,
+            old_limit,
+            new_limit,
+            pq_nonce: vault.pq_nonce,
+        }
+        .publish(&env);
+
+        Ok(envelope)
+    }
+
+    /// Proactive post-quantum panic freeze (CAP-87 ML-DSA-44):
+    /// Immediately freezes the entire vault even before an attacker queues a withdrawal.
+    pub fn pq_emergency_freeze_vault(
+        env: Env,
+        vault_id: u64,
+        pq_sig: BytesN<2420>,
+    ) -> Result<VaultConfig, VaultError> {
+        let mut vault = Self::load_vault(&env, vault_id)?;
+        let msg = Self::build_panic_message(&env, vault_id, vault.pq_nonce);
+        Self::verify_pq_signature(&env, &vault.pq_public_key, &msg, &pq_sig);
+
+        vault.pq_nonce += 1;
+        vault.frozen = true;
+        Self::save_vault(&env, &vault);
+
+        PqPanicFrozen {
+            vault_id,
+            pq_nonce: vault.pq_nonce,
+        }
+        .publish(&env);
+
+        Ok(vault)
+    }
+
+    /// Rotates the ML-DSA-44 post-quantum guardian key itself, authorized by the current guardian key.
+    pub fn pq_rotate_guardian(
+        env: Env,
+        vault_id: u64,
+        new_pq_public_key: BytesN<1312>,
+        pq_sig: BytesN<2420>,
+    ) -> Result<VaultConfig, VaultError> {
+        let mut vault = Self::load_vault(&env, vault_id)?;
+        let msg =
+            Self::build_guardian_rotate_message(&env, vault_id, vault.pq_nonce, &new_pq_public_key);
+        Self::verify_pq_signature(&env, &vault.pq_public_key, &msg, &pq_sig);
+
+        vault.pq_nonce += 1;
+        vault.pq_public_key = new_pq_public_key;
+        Self::save_vault(&env, &vault);
+
+        PqGuardianRotated {
+            vault_id,
             pq_nonce: vault.pq_nonce,
         }
         .publish(&env);

@@ -20,7 +20,7 @@ export const STELLAR_RPC_URL =
 
 export const CONTRACT_ID =
   process.env.NEXT_PUBLIC_QUANTUM_VAULT_CONTRACT_ID ||
-  "CAQ7S33V43NEZYG6ZW24NZKIW7PMZPGWTF5TSBKUVZYBEWITXKYUY4VN";
+  "CAZNS5YB7LZ4KV43UVOE3L2432GO43Q3W576LG5RXWWH2IAFFJPTEBFH";
 
 export const XLM_SAC_ID =
   process.env.NEXT_PUBLIC_XLM_SAC_CONTRACT_ID ||
@@ -151,6 +151,54 @@ export function encodeMuxedContractAddress(
   const idBuf = Buffer.alloc(8);
   idBuf.writeBigUInt64BE(BigInt(envelopeId));
   return StrKey.encodeMuxedContract(Buffer.concat([Buffer.from(rawContract), idBuf]));
+}
+
+export function decodeMuxedContractAddress(wAddress: string): {
+  contractId: string;
+  envelopeId: string;
+  contractHex: string;
+} {
+  const raw = Buffer.from(StrKey.decodeMuxedContract(wAddress));
+  const contractBytes = raw.subarray(0, 32);
+  const idBytes = raw.subarray(32, 40);
+  return {
+    contractId: StrKey.encodeContract(contractBytes),
+    envelopeId: idBytes.readBigUInt64BE(0).toString(),
+    contractHex: contractBytes.toString("hex"),
+  };
+}
+
+function i128ToBE(val: bigint): Buffer {
+  const b = Buffer.alloc(16);
+  b.writeBigUInt64BE(val >> BigInt(64), 0);
+  b.writeBigUInt64BE(val & BigInt("0xffffffffffffffff"), 8);
+  return b;
+}
+
+export function buildLimitMessage(
+  vaultId: number,
+  envelopeId: number,
+  newLimitStroops: bigint,
+  nonce: number
+): Uint8Array {
+  const prefixBuf = Buffer.from("LIMIT:", "utf8");
+  const vBuf = Buffer.alloc(8);
+  vBuf.writeBigUInt64BE(BigInt(vaultId));
+  const eBuf = Buffer.alloc(8);
+  eBuf.writeBigUInt64BE(BigInt(envelopeId));
+  const limBuf = i128ToBE(newLimitStroops);
+  const nBuf = Buffer.alloc(8);
+  nBuf.writeBigUInt64BE(BigInt(nonce));
+  return new Uint8Array(Buffer.concat([prefixBuf, vBuf, eBuf, limBuf, nBuf]));
+}
+
+export function buildPanicMessage(vaultId: number, nonce: number): Uint8Array {
+  const prefixBuf = Buffer.from("PANIC:", "utf8");
+  const vBuf = Buffer.alloc(8);
+  vBuf.writeBigUInt64BE(BigInt(vaultId));
+  const nBuf = Buffer.alloc(8);
+  nBuf.writeBigUInt64BE(BigInt(nonce));
+  return new Uint8Array(Buffer.concat([prefixBuf, vBuf, nBuf]));
 }
 
 export function buildActionMessage(
@@ -543,6 +591,88 @@ export async function pqUnfreezeAndRotateOnChain(
     nativeToScVal(Buffer.from(sig), { type: "bytes" }),
   ]);
   return { hash: res.hash, signatureBytes: sig.length };
+}
+
+export async function pqUpdateLimitOnChain(
+  signer: TxSigner,
+  vaultId: number,
+  envelopeId: number,
+  newLimitXlm: number,
+  pqNonce: number,
+  pqSecretKeyHex: string
+): Promise<{ hash: string; signatureBytes: number }> {
+  const newLimitStroops = xlmToStroops(newLimitXlm);
+  const msg = buildLimitMessage(vaultId, envelopeId, newLimitStroops, pqNonce);
+  const sig = signMlDsa44(msg, pqSecretKeyHex);
+  const res = await invokeContract(signer, "pq_update_limit", [
+    nativeToScVal(BigInt(vaultId), { type: "u64" }),
+    nativeToScVal(BigInt(envelopeId), { type: "u64" }),
+    nativeToScVal(newLimitStroops, { type: "i128" }),
+    nativeToScVal(Buffer.from(sig), { type: "bytes" }),
+  ]);
+  return { hash: res.hash, signatureBytes: sig.length };
+}
+
+export async function pqEmergencyFreezeVaultOnChain(
+  signer: TxSigner,
+  vaultId: number,
+  pqNonce: number,
+  pqSecretKeyHex: string
+): Promise<{ hash: string; signatureBytes: number }> {
+  const msg = buildPanicMessage(vaultId, pqNonce);
+  const sig = signMlDsa44(msg, pqSecretKeyHex);
+  const res = await invokeContract(signer, "pq_emergency_freeze_vault", [
+    nativeToScVal(BigInt(vaultId), { type: "u64" }),
+    nativeToScVal(Buffer.from(sig), { type: "bytes" }),
+  ]);
+  return { hash: res.hash, signatureBytes: sig.length };
+}
+
+/**
+ * Live negative cryptographic proof: flips 1 bit in a real 2,420-byte ML-DSA-44 signature
+ * and simulates `pq_emergency_freeze_vault` against live Stellar Protocol 30 RPC to prove on-chain rejection.
+ */
+export async function testForgedMlDsaSignatureOnChain(
+  sourcePublicKey: string,
+  vaultId: number,
+  pqNonce: number,
+  pqSecretKeyHex: string
+): Promise<{ rejected: boolean; rpcError: string; flippedByteHex: string }> {
+  const msg = buildPanicMessage(vaultId, pqNonce);
+  const validSig = signMlDsa44(msg, pqSecretKeyHex);
+  const forged = new Uint8Array(validSig);
+  const origByte = forged[0];
+  forged[0] ^= 0x01;
+  const flippedByteHex = `0x${origByte.toString(16).padStart(2, "0")} -> 0x${forged[0].toString(16).padStart(2, "0")}`;
+
+  const account = await server.getAccount(sourcePublicKey);
+  const tx = new TransactionBuilder(account, {
+    fee: "100000",
+    networkPassphrase: Networks.TESTNET,
+  })
+    .addOperation(
+      contract.call(
+        "pq_emergency_freeze_vault",
+        nativeToScVal(BigInt(vaultId), { type: "u64" }),
+        nativeToScVal(Buffer.from(forged), { type: "bytes" })
+      )
+    )
+    .setTimeout(30)
+    .build();
+
+  const sim = await server.simulateTransaction(tx);
+  if (rpc.Api.isSimulationError(sim)) {
+    return {
+      rejected: true,
+      rpcError: sim.error,
+      flippedByteHex,
+    };
+  }
+  return {
+    rejected: false,
+    rpcError: "Unexpectedly accepted!",
+    flippedByteHex,
+  };
 }
 
 export async function launchOneClickSandbox(
