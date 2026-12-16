@@ -3,6 +3,7 @@
 Quick verification & runbook for automated reviewers and coding agents.
 
 ## Environment
+- **Live Demo URL:** `https://quantum-vault-nine.vercel.app`
 - **Network:** Stellar Testnet (`https://soroban-testnet.stellar.org`, Protocol 30 "Bell")
 - **Deployed Contract ID (v0.2):** `CAZNS5YB7LZ4KV43UVOE3L2432GO43Q3W576LG5RXWWH2IAFFJPTEBFH`
 - **Native XLM SAC (Testnet):** `CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC`

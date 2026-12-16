@@ -4,6 +4,7 @@
 
 # QuantumVault — Post-Quantum Treasury & Muxed Envelopes on Stellar Protocol 30 ("Bell")
 
+> **Live Production Demo:** **[https://quantum-vault-nine.vercel.app](https://quantum-vault-nine.vercel.app)** *(Click **Launch 1-Click Testnet Sandbox** — zero wallet extension required!)*  
 > **Built for Stellar Hacks: Full Orbit (December 2026).**  
 > A multi-envelope corporate treasury on Stellar Protocol 30 that survives both **compromised hot keys** and **future quantum attacks** by combining **CAP-84 `W...` Muxed Contract Addresses**, **PQ-locked per-envelope spend caps with timelock interception**, and **CAP-87 native on-chain NIST FIPS 204 `ML-DSA-44` post-quantum emergency recovery**.
 
