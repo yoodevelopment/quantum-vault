@@ -1,13 +1,54 @@
 import { createHash } from "node:crypto";
 import { StrKey } from "@stellar/stellar-sdk";
-import { ml_dsa44 } from "@noble/post-quantum/ml-dsa.js";
+import { ml_dsa44, ml_dsa65, ml_dsa87 } from "@noble/post-quantum/ml-dsa.js";
 
 export const DEFAULT_TESTNET_CONTRACT_ID =
-  "CAZNS5YB7LZ4KV43UVOE3L2432GO43Q3W576LG5RXWWH2IAFFJPTEBFH";
+  "CBBCSICSATLGDPH7QPOXDACNRES2RN4NB6UGYULQWMFXJF4K2DRH7HUF";
 export const DEFAULT_TESTNET_XLM_SAC =
   "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC";
 export const PQ_CONTEXT_LABEL = "quantum-vault:v1:testnet";
 export const PQ_CONTEXT_BYTES = new TextEncoder().encode(PQ_CONTEXT_LABEL);
+
+export const PQ_ALGORITHMS = {
+  44: {
+    code: 44,
+    name: "ML-DSA-44",
+    nistLevel: "NIST Level 2",
+    pkBytes: 1312,
+    skBytes: 2560,
+    sigBytes: 2420,
+    hostFn: "ml_dsa_44_verify",
+    impl: ml_dsa44,
+  },
+  65: {
+    code: 65,
+    name: "ML-DSA-65",
+    nistLevel: "NIST Level 3 (CNSA 2.0)",
+    pkBytes: 1952,
+    skBytes: 4032,
+    sigBytes: 3309,
+    hostFn: "ml_dsa_65_verify",
+    impl: ml_dsa65,
+  },
+  87: {
+    code: 87,
+    name: "ML-DSA-87",
+    nistLevel: "NIST Level 5 (Max PQ)",
+    pkBytes: 2592,
+    skBytes: 4896,
+    sigBytes: 4627,
+    hostFn: "ml_dsa_87_verify",
+    impl: ml_dsa87,
+  },
+};
+
+export function getPqSpec(alg = 44) {
+  const spec = PQ_ALGORITHMS[Number(alg)];
+  if (!spec) {
+    throw new Error(`Unsupported ML-DSA tier: ${alg}. Expected 44, 65, or 87.`);
+  }
+  return spec;
+}
 
 /**
  * Encodes a Stellar Protocol 30 CAP-84 `W...` Muxed Contract Address from a `C...` contract ID and `u64` envelope ID.
@@ -39,6 +80,12 @@ export function decodeMuxedContractAddress(wAddress) {
     envelopeId: idBytes.readBigUInt64BE(0),
     contractHex: contractBytes.toString("hex"),
   };
+}
+
+function u32BE(val) {
+  const b = Buffer.alloc(4);
+  b.writeUInt32BE(Number(val));
+  return b;
 }
 
 function u64BE(val) {
@@ -116,65 +163,101 @@ export function buildPanicMessage(vaultId, nonce) {
   );
 }
 
-export function buildGuardianRotateMessage(vaultId, nonce, newPqPublicKey) {
-  const pkBytes =
-    typeof newPqPublicKey === "string"
-      ? Buffer.from(newPqPublicKey.replace(/^0x/, ""), "hex")
-      : Buffer.from(newPqPublicKey);
-  if (pkBytes.length !== 1312) {
-    throw new Error(`Expected 1312-byte ML-DSA-44 public key, got ${pkBytes.length}`);
-  }
-  const pkHash = createHash("sha256").update(pkBytes).digest();
+export function buildGuardiansRotateMessage(
+  vaultId,
+  nonce,
+  newAlg,
+  newThreshold,
+  newGuardians
+) {
+  const spec = getPqSpec(newAlg);
+  const buffers = newGuardians.map((pk) => {
+    const buf =
+      typeof pk === "string"
+        ? Buffer.from(pk.replace(/^0x/, ""), "hex")
+        : Buffer.from(pk);
+    if (buf.length !== spec.pkBytes) {
+      throw new Error(
+        `Expected ${spec.pkBytes}-byte ${spec.name} public key, got ${buf.length}`
+      );
+    }
+    return buf;
+  });
+  const keysHash = createHash("sha256").update(Buffer.concat(buffers)).digest();
   return new Uint8Array(
     Buffer.concat([
-      Buffer.from("GUARDIAN:", "utf8"),
+      Buffer.from("GUARDIANS:", "utf8"),
       u64BE(vaultId),
       u64BE(nonce),
-      pkHash,
+      u32BE(spec.code),
+      u32BE(newThreshold),
+      keysHash,
     ])
   );
 }
 
+export function generateMlDsaKeypair(alg = 44) {
+  return getPqSpec(alg).impl.keygen();
+}
+
+export function signMlDsa(alg, message, secretKey, context = PQ_CONTEXT_BYTES) {
+  return getPqSpec(alg).impl.sign(message, secretKey, { context });
+}
+
+export function verifyMlDsa(
+  alg,
+  signature,
+  message,
+  publicKey,
+  context = PQ_CONTEXT_BYTES
+) {
+  return getPqSpec(alg).impl.verify(signature, message, publicKey, { context });
+}
+
+// Backwards-compatible ML-DSA-44 helpers
 export function generateMlDsa44Keypair() {
-  return ml_dsa44.keygen();
+  return generateMlDsaKeypair(44);
 }
-
 export function signMlDsa44(message, secretKey, context = PQ_CONTEXT_BYTES) {
-  return ml_dsa44.sign(message, secretKey, { context });
+  return signMlDsa(44, message, secretKey, context);
 }
-
 export function verifyMlDsa44(
   signature,
   message,
   publicKey,
   context = PQ_CONTEXT_BYTES
 ) {
-  return ml_dsa44.verify(signature, message, publicKey, { context });
+  return verifyMlDsa(44, signature, message, publicKey, context);
 }
 
 /**
  * Air-gapped helper: signs a hex-encoded canonical CAP-87 payload offline
- * using a hex-encoded ML-DSA-44 secret key and returns the 2,420-byte hex signature.
+ * for ML-DSA-44, ML-DSA-65, or ML-DSA-87 and returns the hex signature.
  */
-export function signPayloadHex(payloadHex, secretKeyHex, context = PQ_CONTEXT_BYTES) {
+export function signPayloadHex(
+  payloadHex,
+  secretKeyHex,
+  alg = 44,
+  context = PQ_CONTEXT_BYTES
+) {
   const msg = new Uint8Array(Buffer.from(payloadHex.replace(/^0x/, ""), "hex"));
   const sk = new Uint8Array(Buffer.from(secretKeyHex.replace(/^0x/, ""), "hex"));
-  const sig = signMlDsa44(msg, sk, context);
+  const sig = signMlDsa(alg, msg, sk, context);
   return Buffer.from(sig).toString("hex");
 }
 
 /**
- * Air-gapped helper: verifies a hex-encoded 2,420-byte ML-DSA-44 signature
- * against a hex payload and 1,312-byte public key.
+ * Air-gapped helper: verifies a hex-encoded ML-DSA signature against a hex payload & public key.
  */
 export function verifyPayloadHex(
   signatureHex,
   payloadHex,
   publicKeyHex,
+  alg = 44,
   context = PQ_CONTEXT_BYTES
 ) {
   const sig = new Uint8Array(Buffer.from(signatureHex.replace(/^0x/, ""), "hex"));
   const msg = new Uint8Array(Buffer.from(payloadHex.replace(/^0x/, ""), "hex"));
   const pk = new Uint8Array(Buffer.from(publicKeyHex.replace(/^0x/, ""), "hex"));
-  return verifyMlDsa44(sig, msg, pk, context);
+  return verifyMlDsa(alg, sig, msg, pk, context);
 }

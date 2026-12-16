@@ -8,7 +8,7 @@ on:
 
 jobs:
   soroban-contract:
-    name: Soroban Rust Contract (15 Unit Tests)
+    name: Soroban Rust Contract (18 Unit Tests)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

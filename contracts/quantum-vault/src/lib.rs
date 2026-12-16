@@ -7,10 +7,11 @@ use soroban_sdk::{
 };
 
 pub use types::{
-    DataKey, Envelope, EnvelopeCreated, InstantSpent, MuxedDeposited, PendingWithdrawal,
-    PqFreezeCancelled, PqGuardianRotated, PqLimitUpdated, PqOwnerRotated, PqPanicFrozen,
-    PqWithdrawalApproved, SpendResult, VaultConfig, VaultCreated, VaultError, WithdrawalExecuted,
-    WithdrawalQueued, WithdrawalStatus, MAX_TIMELOCK_SECS, MIN_TIMELOCK_SECS, PQ_CONTEXT,
+    DataKey, Envelope, EnvelopeCreated, GuardianProof, InstantSpent, MuxedDeposited,
+    PendingWithdrawal, PqAlgorithm, PqFreezeCancelled, PqGuardiansRotated, PqLimitUpdated,
+    PqOwnerRotated, PqPanicFrozen, PqWithdrawalApproved, SpendResult, VaultConfig, VaultCreated,
+    VaultError, WithdrawalExecuted, WithdrawalQueued, WithdrawalStatus, MAX_GUARDIANS,
+    MAX_TIMELOCK_SECS, MIN_TIMELOCK_SECS, PQ_CONTEXT,
 };
 
 const LEDGER_TTL_THRESHOLD: u32 = 17_280; // ~1 day
@@ -91,6 +92,31 @@ impl QuantumVaultContract {
         Self::bump_persistent(env, &key);
     }
 
+    fn validate_guardian_set(
+        alg: PqAlgorithm,
+        guardians: &Vec<Bytes>,
+        threshold: u32,
+    ) -> Result<(), VaultError> {
+        let count = guardians.len();
+        if count == 0 || count > MAX_GUARDIANS || threshold == 0 || threshold > count {
+            return Err(VaultError::InvalidGuardianSet);
+        }
+        let expected_len = alg.expected_pk_len();
+        for i in 0..count {
+            let pk = guardians.get(i).ok_or(VaultError::InvalidGuardianSet)?;
+            if pk.len() != expected_len {
+                return Err(VaultError::InvalidPqKeyLength);
+            }
+            for j in (i + 1)..count {
+                let other = guardians.get(j).ok_or(VaultError::InvalidGuardianSet)?;
+                if pk == other {
+                    return Err(VaultError::InvalidGuardianSet);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Builds deterministic canonical bytes: `prefix || vault_id (BE) || target_id (BE) || nonce (BE)`.
     fn build_action_message(
         env: &Env,
@@ -151,43 +177,132 @@ impl QuantumVaultContract {
         msg
     }
 
-    /// Builds deterministic canonical bytes: `b"GUARDIAN:" || vault_id (BE) || nonce (BE) || sha256(new_pq_public_key)`.
-    fn build_guardian_rotate_message(
+    /// Builds deterministic canonical bytes:
+    /// `b"GUARDIANS:" || vault_id (BE) || nonce (BE) || new_alg (u32 BE) || new_threshold (u32 BE) || sha256(concat(new_guardians))`.
+    fn build_guardians_rotate_message(
         env: &Env,
         vault_id: u64,
         nonce: u64,
-        new_pq_public_key: &BytesN<1312>,
+        new_alg: PqAlgorithm,
+        new_threshold: u32,
+        new_guardians: &Vec<Bytes>,
     ) -> Bytes {
-        let pk_hash = env.crypto().sha256(&Bytes::from_slice(env, &new_pq_public_key.to_array()));
-        let mut msg = Bytes::from_slice(env, b"GUARDIAN:");
+        let mut concat_keys = Bytes::new(env);
+        for pk in new_guardians.iter() {
+            concat_keys.append(&pk);
+        }
+        let keys_hash = env.crypto().sha256(&concat_keys);
+
+        let mut msg = Bytes::from_slice(env, b"GUARDIANS:");
         msg.append(&Bytes::from_slice(env, &vault_id.to_be_bytes()));
         msg.append(&Bytes::from_slice(env, &nonce.to_be_bytes()));
-        msg.append(&Bytes::from_slice(env, &pk_hash.to_array()));
+        msg.append(&Bytes::from_slice(env, &new_alg.code().to_be_bytes()));
+        msg.append(&Bytes::from_slice(env, &new_threshold.to_be_bytes()));
+        msg.append(&Bytes::from_slice(env, &keys_hash.to_array()));
         msg
     }
 
-    /// Verifies a NIST FIPS 204 ML-DSA-44 signature natively via Protocol 30 (CAP-87).
-    /// Panics immediately if verification fails.
-    fn verify_pq_signature(
+    /// Verifies a single NIST FIPS 204 ML-DSA signature natively via Stellar Protocol 30 (CAP-87).
+    /// Dispatches to `ml_dsa_44_verify`, `ml_dsa_65_verify`, or `ml_dsa_87_verify` according to `alg`.
+    /// Panics immediately in the Stellar host if cryptographic verification fails.
+    fn verify_single_pq(
         env: &Env,
-        public_key: &BytesN<1312>,
+        alg: PqAlgorithm,
+        public_key: &Bytes,
         message: &Bytes,
-        signature: &BytesN<2420>,
-    ) {
+        signature: &Bytes,
+    ) -> Result<(), VaultError> {
         let context = Bytes::from_slice(env, PQ_CONTEXT);
-        env.crypto()
-            .ml_dsa_44_verify(public_key, message, signature, &context);
+        match alg {
+            PqAlgorithm::MlDsa44 => {
+                let pk_n: BytesN<1312> = public_key
+                    .clone()
+                    .try_into()
+                    .map_err(|_| VaultError::InvalidPqKeyLength)?;
+                let sig_n: BytesN<2420> = signature
+                    .clone()
+                    .try_into()
+                    .map_err(|_| VaultError::InvalidPqSigLength)?;
+                env.crypto()
+                    .ml_dsa_44_verify(&pk_n, message, &sig_n, &context);
+            }
+            PqAlgorithm::MlDsa65 => {
+                let pk_n: BytesN<1952> = public_key
+                    .clone()
+                    .try_into()
+                    .map_err(|_| VaultError::InvalidPqKeyLength)?;
+                let sig_n: BytesN<3309> = signature
+                    .clone()
+                    .try_into()
+                    .map_err(|_| VaultError::InvalidPqSigLength)?;
+                env.crypto()
+                    .ml_dsa_65_verify(&pk_n, message, &sig_n, &context);
+            }
+            PqAlgorithm::MlDsa87 => {
+                let pk_n: BytesN<2592> = public_key
+                    .clone()
+                    .try_into()
+                    .map_err(|_| VaultError::InvalidPqKeyLength)?;
+                let sig_n: BytesN<4627> = signature
+                    .clone()
+                    .try_into()
+                    .map_err(|_| VaultError::InvalidPqSigLength)?;
+                env.crypto()
+                    .ml_dsa_87_verify(&pk_n, message, &sig_n, &context);
+            }
+        }
+        Ok(())
+    }
+
+    /// Verifies an M-of-N quorum of distinct NIST FIPS 204 ML-DSA guardian signatures.
+    fn verify_pq_quorum(
+        env: &Env,
+        vault: &VaultConfig,
+        message: &Bytes,
+        proofs: &Vec<GuardianProof>,
+    ) -> Result<u32, VaultError> {
+        let proof_count = proofs.len();
+        let guardian_count = vault.pq_guardians.len();
+        if proof_count < vault.pq_threshold {
+            return Err(VaultError::InsufficientQuorum);
+        }
+        if proof_count > guardian_count {
+            return Err(VaultError::InvalidGuardianIndex);
+        }
+
+        let mut seen_mask: u32 = 0;
+        for proof in proofs.iter() {
+            if proof.guardian_index >= guardian_count {
+                return Err(VaultError::InvalidGuardianIndex);
+            }
+            let bit = 1u32 << proof.guardian_index;
+            if (seen_mask & bit) != 0 {
+                return Err(VaultError::DuplicateGuardianProof);
+            }
+            seen_mask |= bit;
+
+            let pk = vault
+                .pq_guardians
+                .get(proof.guardian_index)
+                .ok_or(VaultError::InvalidGuardianIndex)?;
+            Self::verify_single_pq(env, vault.pq_algorithm, &pk, message, &proof.signature)?;
+        }
+
+        Ok(proof_count)
     }
 }
 
 #[contractimpl]
 impl QuantumVaultContract {
-    /// Creates a new multi-envelope treasury vault protected by a post-quantum ML-DSA-44 guardian key.
+    /// Creates a new multi-envelope treasury vault protected by an M-of-N post-quantum ML-DSA guardian quorum
+    /// supporting all three NIST FIPS 204 tiers on Stellar Protocol 30 (ML-DSA-44, ML-DSA-65, ML-DSA-87).
     pub fn create_vault(
         env: Env,
         owner: Address,
         token: Address,
-        pq_public_key: BytesN<1312>,
+        pq_algorithm: PqAlgorithm,
+        pq_guardians: Vec<Bytes>,
+        pq_threshold: u32,
         timelock_secs: u64,
     ) -> Result<u64, VaultError> {
         owner.require_auth();
@@ -195,13 +310,17 @@ impl QuantumVaultContract {
         if !(MIN_TIMELOCK_SECS..=MAX_TIMELOCK_SECS).contains(&timelock_secs) {
             return Err(VaultError::InvalidTimelock);
         }
+        Self::validate_guardian_set(pq_algorithm, &pq_guardians, pq_threshold)?;
 
+        let guardian_count = pq_guardians.len();
         let vault_id = Self::next_id(&env, DataKey::NextVaultId);
         let vault = VaultConfig {
             id: vault_id,
             owner: owner.clone(),
             token: token.clone(),
-            pq_public_key,
+            pq_algorithm,
+            pq_guardians,
+            pq_threshold,
             timelock_secs,
             frozen: false,
             pq_nonce: 0,
@@ -223,6 +342,9 @@ impl QuantumVaultContract {
             vault_id,
             owner,
             token,
+            pq_algorithm,
+            pq_threshold,
+            guardian_count,
             timelock_secs,
         }
         .publish(&env);
@@ -324,7 +446,7 @@ impl QuantumVaultContract {
 
     /// Hot-key spend from an envelope.
     /// - If `amount <= envelope.spend_limit`: settles immediately.
-    /// - If `amount > envelope.spend_limit`: reserves funds and queues a timelocked withdrawal that the ML-DSA guardian can freeze/cancel.
+    /// - If `amount > envelope.spend_limit`: reserves funds and queues a timelocked withdrawal that the ML-DSA guardian quorum can freeze/cancel.
     pub fn spend(
         env: Env,
         envelope_id: u64,
@@ -451,14 +573,14 @@ impl QuantumVaultContract {
         Ok(withdrawal)
     }
 
-    /// Post-quantum emergency kill-switch (CAP-87 ML-DSA-44).
-    /// Permissionlessly submittable by any relayer/account if the hot key is compromised:
-    /// verifies the ML-DSA-44 signature on-chain, cancels the pending withdrawal, refunds the envelope, and freezes the vault.
+    /// Post-quantum emergency kill-switch (CAP-87 ML-DSA-44 / 65 / 87 M-of-N Quorum).
+    /// Permissionlessly submittable by any relayer if the hot key is compromised:
+    /// verifies the M-of-N ML-DSA quorum natively on-chain, cancels the pending withdrawal, refunds the envelope, and freezes the vault.
     pub fn pq_freeze_and_cancel(
         env: Env,
         vault_id: u64,
         withdrawal_id: u64,
-        pq_sig: BytesN<2420>,
+        proofs: Vec<GuardianProof>,
     ) -> Result<PendingWithdrawal, VaultError> {
         let mut vault = Self::load_vault(&env, vault_id)?;
         let mut withdrawal = Self::load_withdrawal(&env, withdrawal_id)?;
@@ -472,7 +594,7 @@ impl QuantumVaultContract {
 
         let msg =
             Self::build_action_message(&env, b"FREEZE:", vault_id, withdrawal_id, vault.pq_nonce);
-        Self::verify_pq_signature(&env, &vault.pq_public_key, &msg, &pq_sig);
+        let quorum_verified = Self::verify_pq_quorum(&env, &vault, &msg, &proofs)?;
 
         vault.pq_nonce += 1;
         vault.frozen = true;
@@ -491,18 +613,19 @@ impl QuantumVaultContract {
             envelope_id: withdrawal.envelope_id,
             refunded_amount: withdrawal.amount,
             pq_nonce: vault.pq_nonce,
+            quorum_verified,
         }
         .publish(&env);
 
         Ok(withdrawal)
     }
 
-    /// Post-quantum fast approval (CAP-87 ML-DSA-44): allows the guardian to release a legitimate large withdrawal immediately without waiting for the timelock.
+    /// Post-quantum fast approval (CAP-87 M-of-N ML-DSA Quorum): releases a legitimate large withdrawal immediately without waiting for the timelock.
     pub fn pq_approve_withdrawal(
         env: Env,
         vault_id: u64,
         withdrawal_id: u64,
-        pq_sig: BytesN<2420>,
+        proofs: Vec<GuardianProof>,
     ) -> Result<PendingWithdrawal, VaultError> {
         let mut vault = Self::load_vault(&env, vault_id)?;
         if vault.frozen {
@@ -519,7 +642,7 @@ impl QuantumVaultContract {
 
         let msg =
             Self::build_action_message(&env, b"APPROVE:", vault_id, withdrawal_id, vault.pq_nonce);
-        Self::verify_pq_signature(&env, &vault.pq_public_key, &msg, &pq_sig);
+        let quorum_verified = Self::verify_pq_quorum(&env, &vault, &msg, &proofs)?;
 
         vault.pq_nonce += 1;
         Self::save_vault(&env, &vault);
@@ -544,23 +667,24 @@ impl QuantumVaultContract {
             to: withdrawal.to.clone(),
             amount: withdrawal.amount,
             pq_nonce: vault.pq_nonce,
+            quorum_verified,
         }
         .publish(&env);
 
         Ok(withdrawal)
     }
 
-    /// Post-quantum recovery (CAP-87 ML-DSA-44): rotates a compromised hot owner address to a safe new owner and unfreezes the vault.
+    /// Post-quantum recovery (CAP-87 M-of-N ML-DSA Quorum): rotates a compromised hot owner address to a safe new owner and unfreezes the vault.
     pub fn pq_unfreeze_and_rotate(
         env: Env,
         vault_id: u64,
         new_owner: Address,
-        pq_sig: BytesN<2420>,
+        proofs: Vec<GuardianProof>,
     ) -> Result<VaultConfig, VaultError> {
         let mut vault = Self::load_vault(&env, vault_id)?;
 
         let msg = Self::build_rotate_message(&env, vault_id, vault.pq_nonce, &new_owner)?;
-        Self::verify_pq_signature(&env, &vault.pq_public_key, &msg, &pq_sig);
+        let quorum_verified = Self::verify_pq_quorum(&env, &vault, &msg, &proofs)?;
 
         let old_owner = vault.owner.clone();
         vault.pq_nonce += 1;
@@ -573,20 +697,21 @@ impl QuantumVaultContract {
             old_owner,
             new_owner,
             pq_nonce: vault.pq_nonce,
+            quorum_verified,
         }
         .publish(&env);
 
         Ok(vault)
     }
 
-    /// Post-quantum spend policy update (CAP-87 ML-DSA-44):
-    /// Only the ML-DSA-44 guardian can change an envelope's instant spend limit, preventing a compromised hot key from raising its own limit.
+    /// Post-quantum spend policy update (CAP-87 M-of-N ML-DSA Quorum):
+    /// Only the ML-DSA guardian quorum can change an envelope's instant spend limit, preventing a compromised hot key from raising its own limit.
     pub fn pq_update_limit(
         env: Env,
         vault_id: u64,
         envelope_id: u64,
         new_limit: i128,
-        pq_sig: BytesN<2420>,
+        proofs: Vec<GuardianProof>,
     ) -> Result<Envelope, VaultError> {
         if new_limit <= 0 {
             return Err(VaultError::InvalidAmount);
@@ -598,7 +723,7 @@ impl QuantumVaultContract {
         }
 
         let msg = Self::build_limit_message(&env, vault_id, envelope_id, new_limit, vault.pq_nonce);
-        Self::verify_pq_signature(&env, &vault.pq_public_key, &msg, &pq_sig);
+        let quorum_verified = Self::verify_pq_quorum(&env, &vault, &msg, &proofs)?;
 
         vault.pq_nonce += 1;
         Self::save_vault(&env, &vault);
@@ -613,22 +738,23 @@ impl QuantumVaultContract {
             old_limit,
             new_limit,
             pq_nonce: vault.pq_nonce,
+            quorum_verified,
         }
         .publish(&env);
 
         Ok(envelope)
     }
 
-    /// Proactive post-quantum panic freeze (CAP-87 ML-DSA-44):
+    /// Proactive post-quantum panic freeze (CAP-87 M-of-N ML-DSA Quorum):
     /// Immediately freezes the entire vault even before an attacker queues a withdrawal.
     pub fn pq_emergency_freeze_vault(
         env: Env,
         vault_id: u64,
-        pq_sig: BytesN<2420>,
+        proofs: Vec<GuardianProof>,
     ) -> Result<VaultConfig, VaultError> {
         let mut vault = Self::load_vault(&env, vault_id)?;
         let msg = Self::build_panic_message(&env, vault_id, vault.pq_nonce);
-        Self::verify_pq_signature(&env, &vault.pq_public_key, &msg, &pq_sig);
+        let quorum_verified = Self::verify_pq_quorum(&env, &vault, &msg, &proofs)?;
 
         vault.pq_nonce += 1;
         vault.frozen = true;
@@ -637,35 +763,66 @@ impl QuantumVaultContract {
         PqPanicFrozen {
             vault_id,
             pq_nonce: vault.pq_nonce,
+            quorum_verified,
         }
         .publish(&env);
 
         Ok(vault)
     }
 
-    /// Rotates the ML-DSA-44 post-quantum guardian key itself, authorized by the current guardian key.
-    pub fn pq_rotate_guardian(
+    /// Rotates the M-of-N ML-DSA guardian quorum and optionally upgrades the NIST FIPS 204 security tier
+    /// (e.g., upgrading a startup 1-of-1 ML-DSA-44 vault to an enterprise 2-of-3 ML-DSA-65 CNSA 2.0 quorum).
+    pub fn pq_rotate_guardians(
         env: Env,
         vault_id: u64,
-        new_pq_public_key: BytesN<1312>,
-        pq_sig: BytesN<2420>,
+        new_algorithm: PqAlgorithm,
+        new_guardians: Vec<Bytes>,
+        new_threshold: u32,
+        proofs: Vec<GuardianProof>,
     ) -> Result<VaultConfig, VaultError> {
+        Self::validate_guardian_set(new_algorithm, &new_guardians, new_threshold)?;
         let mut vault = Self::load_vault(&env, vault_id)?;
-        let msg =
-            Self::build_guardian_rotate_message(&env, vault_id, vault.pq_nonce, &new_pq_public_key);
-        Self::verify_pq_signature(&env, &vault.pq_public_key, &msg, &pq_sig);
 
+        let msg = Self::build_guardians_rotate_message(
+            &env,
+            vault_id,
+            vault.pq_nonce,
+            new_algorithm,
+            new_threshold,
+            &new_guardians,
+        );
+        Self::verify_pq_quorum(&env, &vault, &msg, &proofs)?;
+
+        let new_guardian_count = new_guardians.len();
         vault.pq_nonce += 1;
-        vault.pq_public_key = new_pq_public_key;
+        vault.pq_algorithm = new_algorithm;
+        vault.pq_guardians = new_guardians;
+        vault.pq_threshold = new_threshold;
         Self::save_vault(&env, &vault);
 
-        PqGuardianRotated {
+        PqGuardiansRotated {
             vault_id,
+            new_algorithm,
+            new_threshold,
+            new_guardian_count,
             pq_nonce: vault.pq_nonce,
         }
         .publish(&env);
 
         Ok(vault)
+    }
+
+    /// Live Protocol 30 CAP-87 verification benchmark helper for comparing real Soroban CPU instructions
+    /// and resource fees across ML-DSA-44, ML-DSA-65, and ML-DSA-87 via read-only RPC simulation.
+    pub fn bench_verify_pq(
+        env: Env,
+        alg: PqAlgorithm,
+        public_key: Bytes,
+        message: Bytes,
+        signature: Bytes,
+    ) -> Result<bool, VaultError> {
+        Self::verify_single_pq(&env, alg, &public_key, &message, &signature)?;
+        Ok(true)
     }
 
     // --- Read-Only View Functions ---

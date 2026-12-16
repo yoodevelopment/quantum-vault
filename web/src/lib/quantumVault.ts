@@ -11,7 +11,7 @@ import {
   scValToNative,
   xdr,
 } from "@stellar/stellar-sdk";
-import { ml_dsa44 } from "@noble/post-quantum/ml-dsa.js";
+import { ml_dsa44, ml_dsa65, ml_dsa87 } from "@noble/post-quantum/ml-dsa.js";
 import freighterApi from "@stellar/freighter-api";
 
 export const STELLAR_RPC_URL =
@@ -20,7 +20,7 @@ export const STELLAR_RPC_URL =
 
 export const CONTRACT_ID =
   process.env.NEXT_PUBLIC_QUANTUM_VAULT_CONTRACT_ID ||
-  "CAZNS5YB7LZ4KV43UVOE3L2432GO43Q3W576LG5RXWWH2IAFFJPTEBFH";
+  "CBBCSICSATLGDPH7QPOXDACNRES2RN4NB6UGYULQWMFXJF4K2DRH7HUF";
 
 export const XLM_SAC_ID =
   process.env.NEXT_PUBLIC_XLM_SAC_CONTRACT_ID ||
@@ -30,13 +30,75 @@ export const PQ_CONTEXT_LABEL = "quantum-vault:v1:testnet";
 export const PQ_CONTEXT_BYTES = new TextEncoder().encode(PQ_CONTEXT_LABEL);
 export const STROOPS_PER_XLM = 10_000_000;
 
+export type PqAlgCode = 44 | 65 | 87;
 export type SignerMode = "sandbox" | "freighter" | "readonly";
+
+export interface PqAlgorithmSpec {
+  code: PqAlgCode;
+  name: string;
+  nistLevel: string;
+  pkBytes: number;
+  skBytes: number;
+  sigBytes: number;
+  hostFn: string;
+}
+
+export const PQ_SPECS: Record<PqAlgCode, PqAlgorithmSpec> = {
+  44: {
+    code: 44,
+    name: "ML-DSA-44",
+    nistLevel: "NIST L2",
+    pkBytes: 1312,
+    skBytes: 2560,
+    sigBytes: 2420,
+    hostFn: "ml_dsa_44_verify",
+  },
+  65: {
+    code: 65,
+    name: "ML-DSA-65",
+    nistLevel: "NIST L3 · CNSA 2.0",
+    pkBytes: 1952,
+    skBytes: 4032,
+    sigBytes: 3309,
+    hostFn: "ml_dsa_65_verify",
+  },
+  87: {
+    code: 87,
+    name: "ML-DSA-87",
+    nistLevel: "NIST L5 · Max PQ",
+    pkBytes: 2592,
+    skBytes: 4896,
+    sigBytes: 4627,
+    hostFn: "ml_dsa_87_verify",
+  },
+};
+
+export function getPqSpec(code: number): PqAlgorithmSpec {
+  if (code === 65) return PQ_SPECS[65];
+  if (code === 87) return PQ_SPECS[87];
+  return PQ_SPECS[44];
+}
+
+function getMlDsaImpl(code: PqAlgCode) {
+  if (code === 65) return ml_dsa65;
+  if (code === 87) return ml_dsa87;
+  return ml_dsa44;
+}
+
+export interface GuardianKeyEntry {
+  index: number;
+  role: string;
+  publicKeyHex: string;
+  secretKeyHex: string;
+}
 
 export interface VaultState {
   id: number;
   owner: string;
   token: string;
-  pqPublicKeyHex: string;
+  pqAlgorithm: PqAlgCode;
+  pqGuardiansHex: string[];
+  pqThreshold: number;
   pqPublicKeyBytes: number;
   timelockSecs: number;
   frozen: boolean;
@@ -91,16 +153,76 @@ export interface AuditEntry {
   telemetry?: TxTelemetry;
 }
 
+export interface WatchtowerEventItem {
+  id: string;
+  ledger: number;
+  closedAt: string;
+  eventName: string;
+  vaultId: number | null;
+  txHash: string;
+  summary: string;
+  severity: "alert" | "pq" | "info";
+}
+
+export interface PqBenchmarkRow {
+  code: PqAlgCode;
+  name: string;
+  nistLevel: string;
+  pkBytes: number;
+  sigBytes: number;
+  signMs: number;
+  cpuInsns: number;
+  feeStroops: number;
+  verifiedOnChain: boolean;
+}
+
 export interface SandboxKeys {
   vaultId: number;
+  pqAlgorithm: PqAlgCode;
+  pqThreshold: number;
   hotSecret: string;
   hotPublic: string;
   vendorPublic: string;
   recoverySecret: string;
   recoveryPublic: string;
-  pqPublicKeyHex: string;
-  pqSecretKeyHex: string;
+  guardians: GuardianKeyEntry[];
 }
+
+export interface SandboxPreset {
+  id: "quorum65" | "solo44" | "sovereign87";
+  label: string;
+  sublabel: string;
+  alg: PqAlgCode;
+  threshold: number;
+  roles: string[];
+}
+
+export const SANDBOX_PRESETS: SandboxPreset[] = [
+  {
+    id: "quorum65",
+    label: "ML-DSA-65 · 2-of-3 Quorum",
+    sublabel: "CNSA 2.0 · CFO + CTO + Legal",
+    alg: 65,
+    threshold: 2,
+    roles: ["CFO Cold Key", "CTO Cold Key", "Legal Guardian"],
+  },
+  {
+    id: "solo44",
+    label: "ML-DSA-44 · 1-of-1",
+    sublabel: "NIST L2 · Fastest Startup",
+    alg: 44,
+    threshold: 1,
+    roles: ["Primary Guardian"],
+  },
+  {
+    id: "sovereign87",
+    label: "ML-DSA-87 · 1-of-1",
+    sublabel: "NIST L5 · Max Quantum",
+    alg: 87,
+    threshold: 1,
+    roles: ["Sovereign Guardian"],
+  },
+];
 
 const server = new rpc.Server(STELLAR_RPC_URL);
 const contract = new Contract(CONTRACT_ID);
@@ -112,7 +234,7 @@ export function bytesToHex(bytes: Uint8Array): string {
 }
 
 export function hexToBytes(hex: string): Uint8Array {
-  const clean = hex.startsWith("0x") ? hex.slice(2) : hex;
+  const clean = hex.trim().replace(/^0x/, "");
   const out = new Uint8Array(clean.length / 2);
   for (let i = 0; i < out.length; i++) {
     out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
@@ -124,7 +246,9 @@ export function formatXlm(stroops: bigint): string {
   const whole = stroops / BigInt(STROOPS_PER_XLM);
   const frac = stroops % BigInt(STROOPS_PER_XLM);
   const fracStr = frac.toString().padStart(7, "0").replace(/0+$/, "");
-  return fracStr ? `${whole.toLocaleString("en-US")}.${fracStr}` : whole.toLocaleString("en-US");
+  return fracStr
+    ? `${whole.toLocaleString("en-US")}.${fracStr}`
+    : whole.toLocaleString("en-US");
 }
 
 export function xlmToStroops(xlm: number | string): bigint {
@@ -148,10 +272,18 @@ export function stellarLabContractUrl(contractId = CONTRACT_ID): string {
   return `https://lab.stellar.org/r/testnet/contract/${contractId}`;
 }
 
-/**
- * Encodes a Protocol 30 CAP-84 `W...` Muxed Contract Address combining
- * the vault contract ID (`C...`) and the envelope `u64` routing ID.
- */
+export function formatCpuInsns(insns: number): string {
+  if (!insns || insns <= 0) return "—";
+  if (insns >= 1_000_000) return `${(insns / 1_000_000).toFixed(2)}M CPU`;
+  if (insns >= 1_000) return `${(insns / 1_000).toFixed(0)}K CPU`;
+  return `${insns} CPU`;
+}
+
+export function formatFeeXlm(stroops: number): string {
+  if (!stroops || stroops <= 0) return "—";
+  return `${(stroops / STROOPS_PER_XLM).toFixed(4)} XLM`;
+}
+
 export function encodeMuxedContractAddress(
   envelopeId: number | bigint,
   contractId = CONTRACT_ID
@@ -159,7 +291,9 @@ export function encodeMuxedContractAddress(
   const rawContract = StrKey.decodeContract(contractId);
   const idBuf = Buffer.alloc(8);
   idBuf.writeBigUInt64BE(BigInt(envelopeId));
-  return StrKey.encodeMuxedContract(Buffer.concat([Buffer.from(rawContract), idBuf]));
+  return StrKey.encodeMuxedContract(
+    Buffer.concat([Buffer.from(rawContract), idBuf])
+  );
 }
 
 export function decodeMuxedContractAddress(wAddress: string): {
@@ -240,13 +374,13 @@ export function buildRotateMessage(
   return new Uint8Array(Buffer.concat([prefixBuf, vBuf, nBuf, ownerBuf]));
 }
 
-export function generateMlDsa44Keypair(): {
+export function generateMlDsaKeypair(alg: PqAlgCode = 44): {
   publicKey: Uint8Array;
   secretKey: Uint8Array;
   publicKeyHex: string;
   secretKeyHex: string;
 } {
-  const keys = ml_dsa44.keygen();
+  const keys = getMlDsaImpl(alg).keygen();
   return {
     publicKey: keys.publicKey,
     secretKey: keys.secretKey,
@@ -255,50 +389,86 @@ export function generateMlDsa44Keypair(): {
   };
 }
 
-export function signMlDsa44(
-  message: Uint8Array,
-  secretKeyHex: string
-): Uint8Array {
-  const sk = hexToBytes(secretKeyHex);
-  return ml_dsa44.sign(message, sk, { context: PQ_CONTEXT_BYTES });
-}
-
-export function signMlDsa44Timed(
+export function signMlDsaTimed(
+  alg: PqAlgCode,
   message: Uint8Array,
   secretKeyHex: string
 ): { signature: Uint8Array; signMs: number } {
+  const sk = hexToBytes(secretKeyHex);
   const t0 = typeof performance !== "undefined" ? performance.now() : Date.now();
-  const signature = signMlDsa44(message, secretKeyHex);
+  const signature = getMlDsaImpl(alg).sign(message, sk, {
+    context: PQ_CONTEXT_BYTES,
+  });
   const t1 = typeof performance !== "undefined" ? performance.now() : Date.now();
   return { signature, signMs: Number((t1 - t0).toFixed(2)) };
 }
 
-export function verifyMlDsa44Local(
+export function verifyMlDsaLocal(
+  alg: PqAlgCode,
   signatureHex: string,
   payloadHex: string,
   publicKeyHex: string
 ): boolean {
   try {
-    const sig = hexToBytes(signatureHex.trim());
-    const msg = hexToBytes(payloadHex.trim());
-    const pk = hexToBytes(publicKeyHex.trim());
-    if (sig.length !== 2420 || pk.length !== 1312) return false;
-    return ml_dsa44.verify(sig, msg, pk, { context: PQ_CONTEXT_BYTES });
+    const spec = getPqSpec(alg);
+    const sig = hexToBytes(signatureHex);
+    const msg = hexToBytes(payloadHex);
+    const pk = hexToBytes(publicKeyHex);
+    if (sig.length !== spec.sigBytes || pk.length !== spec.pkBytes) return false;
+    return getMlDsaImpl(alg).verify(sig, msg, pk, { context: PQ_CONTEXT_BYTES });
   } catch {
     return false;
   }
 }
 
-export function formatCpuInsns(insns: number): string {
-  if (!insns || insns <= 0) return "—";
-  if (insns >= 1_000_000) return `${(insns / 1_000_000).toFixed(2)}M CPU`;
-  if (insns >= 1_000) return `${(insns / 1_000).toFixed(0)}K CPU`;
-  return `${insns} CPU`;
+export interface SignedGuardianProof {
+  guardianIndex: number;
+  signature: Uint8Array;
 }
 
-export function formatFeeXlm(stroops: number): string {
-  if (!stroops || stroops <= 0) return "—";
-  return `${(stroops / STROOPS_PER_XLM).toFixed(4)} XLM`;
+function guardiansToScVal(publicKeyHexList: string[]): xdr.ScVal {
+  return xdr.ScVal.scvVec(
+    publicKeyHexList.map((hex) =>
+      nativeToScVal(Buffer.from(hexToBytes(hex)), { type: "bytes" })
+    )
+  );
+}
+
+function proofsToScVal(proofs: SignedGuardianProof[]): xdr.ScVal {
+  return xdr.ScVal.scvVec(
+    proofs.map((p) =>
+      xdr.ScVal.scvMap([
+        new xdr.ScMapEntry({
+          key: xdr.ScVal.scvSymbol("guardian_index"),
+          val: nativeToScVal(p.guardianIndex, { type: "u32" }),
+        }),
+        new xdr.ScMapEntry({
+          key: xdr.ScVal.scvSymbol("signature"),
+          val: nativeToScVal(Buffer.from(p.signature), { type: "bytes" }),
+        }),
+      ])
+    )
+  );
+}
+
+export function signQuorumTimed(
+  alg: PqAlgCode,
+  message: Uint8Array,
+  signers: GuardianKeyEntry[]
+): { proofs: SignedGuardianProof[]; totalSignMs: number; totalSigBytes: number } {
+  let totalSignMs = 0;
+  let totalSigBytes = 0;
+  const proofs: SignedGuardianProof[] = signers.map((g) => {
+    const { signature, signMs } = signMlDsaTimed(alg, message, g.secretKeyHex);
+    totalSignMs += signMs;
+    totalSigBytes += signature.length;
+    return { guardianIndex: g.index, signature };
+  });
+  return {
+    proofs,
+    totalSignMs: Number(totalSignMs.toFixed(2)),
+    totalSigBytes,
+  };
 }
 
 export async function fundTestnetAccount(publicKey: string): Promise<void> {
@@ -307,7 +477,6 @@ export async function fundTestnetAccount(publicKey: string): Promise<void> {
   );
   if (!res.ok) {
     const body = await res.text();
-    // Friendbot returns 400 if already funded; ignore if account already exists
     if (!body.toLowerCase().includes("createaccountalreadyexist")) {
       throw new Error(`Friendbot error (${res.status}): ${body.slice(0, 160)}`);
     }
@@ -433,7 +602,7 @@ async function simulateRead(
   sourcePublicKey: string,
   method: string,
   args: xdr.ScVal[]
-): Promise<unknown> {
+): Promise<{ value: unknown; telemetry: TxTelemetry }> {
   const account = await server.getAccount(sourcePublicKey);
   const tx = new TransactionBuilder(account, {
     fee: "100",
@@ -447,10 +616,10 @@ async function simulateRead(
   if (rpc.Api.isSimulationError(sim)) {
     throw new Error(sim.error);
   }
-  if (!sim.result?.retval) {
-    return null;
-  }
-  return scValToNative(sim.result.retval);
+  return {
+    value: sim.result?.retval ? scValToNative(sim.result.retval) : null,
+    telemetry: extractTelemetry(sim),
+  };
 }
 
 function parseWithdrawalStatus(raw: unknown): WithdrawalStatusLabel {
@@ -472,7 +641,13 @@ function parseWithdrawalStatus(raw: unknown): WithdrawalStatusLabel {
   return "Pending";
 }
 
-// Public read-only anchor account on Testnet (from our verified deployer)
+function parsePqAlgorithm(raw: unknown): PqAlgCode {
+  const num = Number(raw);
+  if (num === 65) return 65;
+  if (num === 87) return 87;
+  return 44;
+}
+
 const READ_ANCHOR_ACCOUNT =
   "GBZRSPDBL3W5TXPWQSPBPBHY5MW7SLMTSQQNK5PAT3ZMD6DTQ62XLB32";
 
@@ -485,46 +660,49 @@ export async function fetchFullVaultState(
   withdrawals: WithdrawalState[];
 }> {
   const vIdVal = nativeToScVal(BigInt(vaultId), { type: "u64" });
-  const [rawVault, rawEnvelopes, rawWithdrawals] = await Promise.all([
+  const [rawVaultRes, rawEnvelopesRes, rawWithdrawalsRes] = await Promise.all([
     simulateRead(sourceAccount, "get_vault", [vIdVal]),
     simulateRead(sourceAccount, "get_vault_envelopes", [vIdVal]),
     simulateRead(sourceAccount, "get_vault_withdrawals", [vIdVal]),
   ]);
 
-  const v = rawVault as Record<string, unknown>;
-  const pkRaw = v.pq_public_key as Uint8Array | Buffer;
-  const pkBytes = pkRaw ? new Uint8Array(pkRaw) : new Uint8Array();
+  const v = rawVaultRes.value as Record<string, unknown>;
+  const alg = parsePqAlgorithm(v.pq_algorithm);
+  const rawGuardians = (v.pq_guardians as Array<Uint8Array | Buffer>) || [];
+  const pqGuardiansHex = rawGuardians.map((g) => bytesToHex(new Uint8Array(g)));
 
   const vault: VaultState = {
     id: Number(v.id),
     owner: String(v.owner),
     token: String(v.token),
-    pqPublicKeyHex: bytesToHex(pkBytes),
-    pqPublicKeyBytes: pkBytes.length,
+    pqAlgorithm: alg,
+    pqGuardiansHex,
+    pqThreshold: Number(v.pq_threshold ?? 1),
+    pqPublicKeyBytes: getPqSpec(alg).pkBytes,
     timelockSecs: Number(v.timelock_secs),
     frozen: Boolean(v.frozen),
     pqNonce: Number(v.pq_nonce),
     createdAt: Number(v.created_at),
   };
 
-  const envelopes: EnvelopeState[] = ((rawEnvelopes as Record<string, unknown>[]) || []).map(
-    (e) => {
-      const id = Number(e.id);
-      return {
-        id,
-        vaultId: Number(e.vault_id),
-        label: String(e.label),
-        spendLimitStroops: BigInt(e.spend_limit as bigint | number | string),
-        balanceStroops: BigInt(e.balance as bigint | number | string),
-        totalSpentStroops: BigInt(e.total_spent as bigint | number | string),
-        createdAt: Number(e.created_at),
-        muxedWAddress: encodeMuxedContractAddress(id),
-      };
-    }
-  );
+  const envelopes: EnvelopeState[] = (
+    (rawEnvelopesRes.value as Record<string, unknown>[]) || []
+  ).map((e) => {
+    const id = Number(e.id);
+    return {
+      id,
+      vaultId: Number(e.vault_id),
+      label: String(e.label),
+      spendLimitStroops: BigInt(e.spend_limit as bigint | number | string),
+      balanceStroops: BigInt(e.balance as bigint | number | string),
+      totalSpentStroops: BigInt(e.total_spent as bigint | number | string),
+      createdAt: Number(e.created_at),
+      muxedWAddress: encodeMuxedContractAddress(id),
+    };
+  });
 
   const withdrawals: WithdrawalState[] = (
-    (rawWithdrawals as Record<string, unknown>[]) || []
+    (rawWithdrawalsRes.value as Record<string, unknown>[]) || []
   )
     .map((w) => ({
       id: Number(w.id),
@@ -541,17 +719,155 @@ export async function fetchFullVaultState(
   return { vault, envelopes, withdrawals };
 }
 
+/**
+ * Runs a live empirical Stellar Protocol 30 CAP-87 benchmark comparing
+ * `ml_dsa_44_verify`, `ml_dsa_65_verify`, and `ml_dsa_87_verify` via read-only RPC simulation.
+ */
+export async function runLiveProtocol30Benchmark(): Promise<PqBenchmarkRow[]> {
+  const testMsg = new TextEncoder().encode("BENCH:quantum-vault-protocol-30");
+  const tiers: PqAlgCode[] = [44, 65, 87];
+
+  const rows = await Promise.all(
+    tiers.map(async (code) => {
+      const spec = getPqSpec(code);
+      const kp = generateMlDsaKeypair(code);
+      const { signature, signMs } = signMlDsaTimed(
+        code,
+        testMsg,
+        kp.secretKeyHex
+      );
+
+      const res = await simulateRead(READ_ANCHOR_ACCOUNT, "bench_verify_pq", [
+        nativeToScVal(code, { type: "u32" }),
+        nativeToScVal(Buffer.from(kp.publicKey), { type: "bytes" }),
+        nativeToScVal(Buffer.from(testMsg), { type: "bytes" }),
+        nativeToScVal(Buffer.from(signature), { type: "bytes" }),
+      ]);
+
+      return {
+        code,
+        name: spec.name,
+        nistLevel: spec.nistLevel,
+        pkBytes: spec.pkBytes,
+        sigBytes: spec.sigBytes,
+        signMs,
+        cpuInsns: res.telemetry.instructions,
+        feeStroops: res.telemetry.minResourceFeeStroops,
+        verifiedOnChain: Boolean(res.value),
+      };
+    })
+  );
+
+  return rows;
+}
+
+/**
+ * Fetches live Soroban `#[contractevent]` emissions from Stellar Protocol 30 RPC (`getEvents`)
+ * powering the built-in Watchtower security monitor.
+ */
+export async function fetchWatchtowerEvents(
+  filterVaultId?: number
+): Promise<{ latestLedger: number; events: WatchtowerEventItem[] }> {
+  const latest = await server.getLatestLedger();
+  const startLedger = Math.max(1, latest.sequence - 2500);
+  const res = await server.getEvents({
+    startLedger,
+    filters: [{ type: "contract", contractIds: [CONTRACT_ID] }],
+    limit: 50,
+  });
+
+  const items: WatchtowerEventItem[] = [];
+  for (const ev of res.events || []) {
+    const topics = (ev.topic || []).map((t) => {
+      try {
+        return scValToNative(t);
+      } catch {
+        return String(t);
+      }
+    });
+    let val: Record<string, unknown> = {};
+    try {
+      const decoded = scValToNative(ev.value);
+      if (decoded && typeof decoded === "object") {
+        val = decoded as Record<string, unknown>;
+      }
+    } catch {
+      val = {};
+    }
+
+    const eventName = String(topics[0] || "event");
+    const vId = topics[1] !== undefined ? Number(topics[1]) : null;
+    if (filterVaultId !== undefined && vId !== null && vId !== filterVaultId) {
+      continue;
+    }
+
+    let summary = `Vault #${vId ?? "?"}`;
+    let severity: "alert" | "pq" | "info" = "info";
+
+    if (eventName === "withdrawal_queued") {
+      severity = "alert";
+      const amt = val.amount ? formatXlm(BigInt(val.amount as bigint | string | number)) : "?";
+      summary = `ALERT: ${amt} XLM trapped in timelock (Withdrawal #${topics[2] ?? "?"})`;
+    } else if (eventName === "pq_freeze_cancelled") {
+      severity = "pq";
+      const amt = val.refunded_amount
+        ? formatXlm(BigInt(val.refunded_amount as bigint | string | number))
+        : "?";
+      summary = `PQ Kill-Switch (${val.quorum_verified ?? 1} sigs): cancelled #${topics[2] ?? "?"}, refunded ${amt} XLM`;
+    } else if (eventName === "pq_owner_rotated") {
+      severity = "pq";
+      summary = `PQ Recovery (${val.quorum_verified ?? 1} sigs): rotated owner → ${shortenAddress(String(val.new_owner ?? ""))}`;
+    } else if (eventName === "pq_limit_updated") {
+      severity = "pq";
+      const lim = val.new_limit ? formatXlm(BigInt(val.new_limit as bigint | string | number)) : "?";
+      summary = `PQ Policy (${val.quorum_verified ?? 1} sigs): Envelope #${topics[2] ?? "?"} cap → ${lim} XLM`;
+    } else if (eventName === "pq_panic_frozen") {
+      severity = "pq";
+      summary = `Proactive PQ Panic Freeze (${val.quorum_verified ?? 1} sigs) · nonce #${val.pq_nonce ?? "?"}`;
+    } else if (eventName === "muxed_deposited") {
+      const amt = val.amount ? formatXlm(BigInt(val.amount as bigint | string | number)) : "?";
+      summary = `CAP-84 W... deposit: +${amt} XLM → Envelope #${topics[2] ?? "?"}`;
+    } else if (eventName === "instant_spent") {
+      const amt = val.amount ? formatXlm(BigInt(val.amount as bigint | string | number)) : "?";
+      summary = `Instant spend: ${amt} XLM from Envelope #${topics[2] ?? "?"}`;
+    } else if (eventName === "vault_created") {
+      summary = `Vault #${vId ?? "?"} created · ML-DSA-${val.pq_algorithm ?? 44} (${val.pq_threshold ?? 1}-of-${val.guardian_count ?? 1})`;
+    } else if (eventName === "envelope_created") {
+      summary = `Envelope #${topics[2] ?? "?"} '${String(val.label ?? "")}' created`;
+    }
+
+    items.push({
+      id: ev.id,
+      ledger: ev.ledger,
+      closedAt: ev.ledgerClosedAt || "",
+      eventName,
+      vaultId: vId,
+      txHash: ev.txHash || "",
+      summary,
+      severity,
+    });
+  }
+
+  return {
+    latestLedger: Number(res.latestLedger || latest.sequence),
+    events: items.reverse(),
+  };
+}
+
 export async function createVaultOnChain(
   signer: TxSigner,
   ownerAddress: string,
-  pqPublicKeyHex: string,
+  pqAlgorithm: PqAlgCode,
+  pqGuardiansHex: string[],
+  pqThreshold: number,
   timelockSecs: number
 ): Promise<{ vaultId: number; hash: string; telemetry: TxTelemetry }> {
-  const pkBytes = hexToBytes(pqPublicKeyHex);
   const res = await invokeContract(signer, "create_vault", [
     new Address(ownerAddress).toScVal(),
     new Address(XLM_SAC_ID).toScVal(),
-    nativeToScVal(Buffer.from(pkBytes), { type: "bytes" }),
+    nativeToScVal(pqAlgorithm, { type: "u32" }),
+    guardiansToScVal(pqGuardiansHex),
+    nativeToScVal(pqThreshold, { type: "u32" }),
     nativeToScVal(BigInt(timelockSecs), { type: "u64" }),
   ]);
   return { vaultId: Number(res.result), hash: res.hash, telemetry: res.telemetry };
@@ -639,19 +955,30 @@ export async function pqFreezeAndCancelOnChain(
   vaultId: number,
   withdrawalId: number,
   pqNonce: number,
-  pqSecretKeyHex: string
-): Promise<{ hash: string; signatureBytes: number; telemetry: TxTelemetry }> {
+  alg: PqAlgCode,
+  quorumSigners: GuardianKeyEntry[]
+): Promise<{
+  hash: string;
+  totalSigBytes: number;
+  quorumCount: number;
+  telemetry: TxTelemetry;
+}> {
   const msg = buildActionMessage("FREEZE:", vaultId, withdrawalId, pqNonce);
-  const { signature: sig, signMs } = signMlDsa44Timed(msg, pqSecretKeyHex);
+  const { proofs, totalSignMs, totalSigBytes } = signQuorumTimed(
+    alg,
+    msg,
+    quorumSigners
+  );
   const res = await invokeContract(signer, "pq_freeze_and_cancel", [
     nativeToScVal(BigInt(vaultId), { type: "u64" }),
     nativeToScVal(BigInt(withdrawalId), { type: "u64" }),
-    nativeToScVal(Buffer.from(sig), { type: "bytes" }),
+    proofsToScVal(proofs),
   ]);
   return {
     hash: res.hash,
-    signatureBytes: sig.length,
-    telemetry: { ...res.telemetry, mlDsaSignMs: signMs },
+    totalSigBytes,
+    quorumCount: proofs.length,
+    telemetry: { ...res.telemetry, mlDsaSignMs: totalSignMs },
   };
 }
 
@@ -660,19 +987,30 @@ export async function pqApproveWithdrawalOnChain(
   vaultId: number,
   withdrawalId: number,
   pqNonce: number,
-  pqSecretKeyHex: string
-): Promise<{ hash: string; signatureBytes: number; telemetry: TxTelemetry }> {
+  alg: PqAlgCode,
+  quorumSigners: GuardianKeyEntry[]
+): Promise<{
+  hash: string;
+  totalSigBytes: number;
+  quorumCount: number;
+  telemetry: TxTelemetry;
+}> {
   const msg = buildActionMessage("APPROVE:", vaultId, withdrawalId, pqNonce);
-  const { signature: sig, signMs } = signMlDsa44Timed(msg, pqSecretKeyHex);
+  const { proofs, totalSignMs, totalSigBytes } = signQuorumTimed(
+    alg,
+    msg,
+    quorumSigners
+  );
   const res = await invokeContract(signer, "pq_approve_withdrawal", [
     nativeToScVal(BigInt(vaultId), { type: "u64" }),
     nativeToScVal(BigInt(withdrawalId), { type: "u64" }),
-    nativeToScVal(Buffer.from(sig), { type: "bytes" }),
+    proofsToScVal(proofs),
   ]);
   return {
     hash: res.hash,
-    signatureBytes: sig.length,
-    telemetry: { ...res.telemetry, mlDsaSignMs: signMs },
+    totalSigBytes,
+    quorumCount: proofs.length,
+    telemetry: { ...res.telemetry, mlDsaSignMs: totalSignMs },
   };
 }
 
@@ -681,19 +1019,30 @@ export async function pqUnfreezeAndRotateOnChain(
   vaultId: number,
   newOwnerAddress: string,
   pqNonce: number,
-  pqSecretKeyHex: string
-): Promise<{ hash: string; signatureBytes: number; telemetry: TxTelemetry }> {
+  alg: PqAlgCode,
+  quorumSigners: GuardianKeyEntry[]
+): Promise<{
+  hash: string;
+  totalSigBytes: number;
+  quorumCount: number;
+  telemetry: TxTelemetry;
+}> {
   const msg = buildRotateMessage(vaultId, pqNonce, newOwnerAddress);
-  const { signature: sig, signMs } = signMlDsa44Timed(msg, pqSecretKeyHex);
+  const { proofs, totalSignMs, totalSigBytes } = signQuorumTimed(
+    alg,
+    msg,
+    quorumSigners
+  );
   const res = await invokeContract(signer, "pq_unfreeze_and_rotate", [
     nativeToScVal(BigInt(vaultId), { type: "u64" }),
     new Address(newOwnerAddress).toScVal(),
-    nativeToScVal(Buffer.from(sig), { type: "bytes" }),
+    proofsToScVal(proofs),
   ]);
   return {
     hash: res.hash,
-    signatureBytes: sig.length,
-    telemetry: { ...res.telemetry, mlDsaSignMs: signMs },
+    totalSigBytes,
+    quorumCount: proofs.length,
+    telemetry: { ...res.telemetry, mlDsaSignMs: totalSignMs },
   };
 }
 
@@ -703,21 +1052,32 @@ export async function pqUpdateLimitOnChain(
   envelopeId: number,
   newLimitXlm: number,
   pqNonce: number,
-  pqSecretKeyHex: string
-): Promise<{ hash: string; signatureBytes: number; telemetry: TxTelemetry }> {
+  alg: PqAlgCode,
+  quorumSigners: GuardianKeyEntry[]
+): Promise<{
+  hash: string;
+  totalSigBytes: number;
+  quorumCount: number;
+  telemetry: TxTelemetry;
+}> {
   const newLimitStroops = xlmToStroops(newLimitXlm);
   const msg = buildLimitMessage(vaultId, envelopeId, newLimitStroops, pqNonce);
-  const { signature: sig, signMs } = signMlDsa44Timed(msg, pqSecretKeyHex);
+  const { proofs, totalSignMs, totalSigBytes } = signQuorumTimed(
+    alg,
+    msg,
+    quorumSigners
+  );
   const res = await invokeContract(signer, "pq_update_limit", [
     nativeToScVal(BigInt(vaultId), { type: "u64" }),
     nativeToScVal(BigInt(envelopeId), { type: "u64" }),
     nativeToScVal(newLimitStroops, { type: "i128" }),
-    nativeToScVal(Buffer.from(sig), { type: "bytes" }),
+    proofsToScVal(proofs),
   ]);
   return {
     hash: res.hash,
-    signatureBytes: sig.length,
-    telemetry: { ...res.telemetry, mlDsaSignMs: signMs },
+    totalSigBytes,
+    quorumCount: proofs.length,
+    telemetry: { ...res.telemetry, mlDsaSignMs: totalSignMs },
   };
 }
 
@@ -725,93 +1085,87 @@ export async function pqEmergencyFreezeVaultOnChain(
   signer: TxSigner,
   vaultId: number,
   pqNonce: number,
-  pqSecretKeyHex: string
-): Promise<{ hash: string; signatureBytes: number; telemetry: TxTelemetry }> {
+  alg: PqAlgCode,
+  quorumSigners: GuardianKeyEntry[]
+): Promise<{
+  hash: string;
+  totalSigBytes: number;
+  quorumCount: number;
+  telemetry: TxTelemetry;
+}> {
   const msg = buildPanicMessage(vaultId, pqNonce);
-  const { signature: sig, signMs } = signMlDsa44Timed(msg, pqSecretKeyHex);
+  const { proofs, totalSignMs, totalSigBytes } = signQuorumTimed(
+    alg,
+    msg,
+    quorumSigners
+  );
   const res = await invokeContract(signer, "pq_emergency_freeze_vault", [
     nativeToScVal(BigInt(vaultId), { type: "u64" }),
-    nativeToScVal(Buffer.from(sig), { type: "bytes" }),
+    proofsToScVal(proofs),
   ]);
   return {
     hash: res.hash,
-    signatureBytes: sig.length,
-    telemetry: { ...res.telemetry, mlDsaSignMs: signMs },
+    totalSigBytes,
+    quorumCount: proofs.length,
+    telemetry: { ...res.telemetry, mlDsaSignMs: totalSignMs },
   };
 }
 
 /**
- * Permissionless air-gapped relayer helpers: broadcast a 2,420-byte ML-DSA-44 signature
- * generated completely offline via `node sdk/cli.mjs sign` or cold storage without exposing the secret key.
+ * Permissionless Air-Gapped Relayer: combines an offline-signed primary ML-DSA hex signature
+ * (from `sdk/cli.mjs sign`) with any required co-signers for M-of-N quorums and broadcasts on-chain.
  */
-export async function relayPreSignedPqPanicFreezeOnChain(
+export async function relayPreSignedQuorumOnChain(
   signer: TxSigner,
+  action: "panic" | "rotate" | "freeze",
   vaultId: number,
-  signatureHex: string
-): Promise<{ hash: string; signatureBytes: number; telemetry: TxTelemetry }> {
-  const sig = hexToBytes(signatureHex.trim());
-  if (sig.length !== 2420) {
-    throw new Error(`Expected 2,420-byte ML-DSA-44 signature (4,840 hex chars), got ${sig.length} bytes.`);
+  proofs: SignedGuardianProof[],
+  opts?: { newOwnerAddress?: string; withdrawalId?: number }
+): Promise<{ hash: string; totalSigBytes: number; telemetry: TxTelemetry }> {
+  const totalSigBytes = proofs.reduce((acc, p) => acc + p.signature.length, 0);
+  if (action === "freeze" && opts?.withdrawalId !== undefined) {
+    const res = await invokeContract(signer, "pq_freeze_and_cancel", [
+      nativeToScVal(BigInt(vaultId), { type: "u64" }),
+      nativeToScVal(BigInt(opts.withdrawalId), { type: "u64" }),
+      proofsToScVal(proofs),
+    ]);
+    return { hash: res.hash, totalSigBytes, telemetry: res.telemetry };
+  }
+  if (action === "rotate" && opts?.newOwnerAddress) {
+    const res = await invokeContract(signer, "pq_unfreeze_and_rotate", [
+      nativeToScVal(BigInt(vaultId), { type: "u64" }),
+      new Address(opts.newOwnerAddress).toScVal(),
+      proofsToScVal(proofs),
+    ]);
+    return { hash: res.hash, totalSigBytes, telemetry: res.telemetry };
   }
   const res = await invokeContract(signer, "pq_emergency_freeze_vault", [
     nativeToScVal(BigInt(vaultId), { type: "u64" }),
-    nativeToScVal(Buffer.from(sig), { type: "bytes" }),
+    proofsToScVal(proofs),
   ]);
-  return { hash: res.hash, signatureBytes: sig.length, telemetry: res.telemetry };
-}
-
-export async function relayPreSignedPqRotateOnChain(
-  signer: TxSigner,
-  vaultId: number,
-  newOwnerAddress: string,
-  signatureHex: string
-): Promise<{ hash: string; signatureBytes: number; telemetry: TxTelemetry }> {
-  const sig = hexToBytes(signatureHex.trim());
-  if (sig.length !== 2420) {
-    throw new Error(`Expected 2,420-byte ML-DSA-44 signature (4,840 hex chars), got ${sig.length} bytes.`);
-  }
-  const res = await invokeContract(signer, "pq_unfreeze_and_rotate", [
-    nativeToScVal(BigInt(vaultId), { type: "u64" }),
-    new Address(newOwnerAddress).toScVal(),
-    nativeToScVal(Buffer.from(sig), { type: "bytes" }),
-  ]);
-  return { hash: res.hash, signatureBytes: sig.length, telemetry: res.telemetry };
-}
-
-export async function relayPreSignedPqFreezeWithdrawalOnChain(
-  signer: TxSigner,
-  vaultId: number,
-  withdrawalId: number,
-  signatureHex: string
-): Promise<{ hash: string; signatureBytes: number; telemetry: TxTelemetry }> {
-  const sig = hexToBytes(signatureHex.trim());
-  if (sig.length !== 2420) {
-    throw new Error(`Expected 2,420-byte ML-DSA-44 signature (4,840 hex chars), got ${sig.length} bytes.`);
-  }
-  const res = await invokeContract(signer, "pq_freeze_and_cancel", [
-    nativeToScVal(BigInt(vaultId), { type: "u64" }),
-    nativeToScVal(BigInt(withdrawalId), { type: "u64" }),
-    nativeToScVal(Buffer.from(sig), { type: "bytes" }),
-  ]);
-  return { hash: res.hash, signatureBytes: sig.length, telemetry: res.telemetry };
+  return { hash: res.hash, totalSigBytes, telemetry: res.telemetry };
 }
 
 /**
- * Live negative cryptographic proof: flips 1 bit in a real 2,420-byte ML-DSA-44 signature
- * and simulates `pq_emergency_freeze_vault` against live Stellar Protocol 30 RPC to prove on-chain rejection.
+ * Live negative cryptographic proof: flips 1 bit in a real NIST FIPS 204 ML-DSA signature
+ * (44, 65, or 87) and simulates `pq_emergency_freeze_vault` against live Stellar Protocol 30 RPC.
  */
 export async function testForgedMlDsaSignatureOnChain(
   sourcePublicKey: string,
   vaultId: number,
   pqNonce: number,
-  pqSecretKeyHex: string
-): Promise<{ rejected: boolean; rpcError: string; flippedByteHex: string }> {
+  alg: PqAlgCode,
+  quorumSigners: GuardianKeyEntry[]
+): Promise<{ rejected: boolean; rpcError: string; flippedByteHex: string; algName: string }> {
+  const spec = getPqSpec(alg);
   const msg = buildPanicMessage(vaultId, pqNonce);
-  const validSig = signMlDsa44(msg, pqSecretKeyHex);
-  const forged = new Uint8Array(validSig);
-  const origByte = forged[0];
-  forged[0] ^= 0x01;
-  const flippedByteHex = `0x${origByte.toString(16).padStart(2, "0")} -> 0x${forged[0].toString(16).padStart(2, "0")}`;
+  const { proofs } = signQuorumTimed(alg, msg, quorumSigners);
+
+  const forged0 = new Uint8Array(proofs[0].signature);
+  const origByte = forged0[0];
+  forged0[0] ^= 0x01;
+  const flippedByteHex = `0x${origByte.toString(16).padStart(2, "0")} -> 0x${forged0[0].toString(16).padStart(2, "0")}`;
+  proofs[0] = { guardianIndex: proofs[0].guardianIndex, signature: forged0 };
 
   const account = await server.getAccount(sourcePublicKey);
   const tx = new TransactionBuilder(account, {
@@ -822,7 +1176,7 @@ export async function testForgedMlDsaSignatureOnChain(
       contract.call(
         "pq_emergency_freeze_vault",
         nativeToScVal(BigInt(vaultId), { type: "u64" }),
-        nativeToScVal(Buffer.from(forged), { type: "bytes" })
+        proofsToScVal(proofs)
       )
     )
     .setTimeout(30)
@@ -834,19 +1188,23 @@ export async function testForgedMlDsaSignatureOnChain(
       rejected: true,
       rpcError: sim.error,
       flippedByteHex,
+      algName: spec.name,
     };
   }
   return {
     rejected: false,
     rpcError: "Unexpectedly accepted!",
     flippedByteHex,
+    algName: spec.name,
   };
 }
 
 export async function launchOneClickSandbox(
+  preset: SandboxPreset,
   onProgress: (step: string) => void
 ): Promise<{ keys: SandboxKeys; audits: AuditEntry[] }> {
   const audits: AuditEntry[] = [];
+  const spec = getPqSpec(preset.alg);
 
   onProgress("Generating & funding 3 fresh Stellar Testnet accounts via Friendbot...");
   const hot = Keypair.random();
@@ -859,20 +1217,40 @@ export async function launchOneClickSandbox(
     fundTestnetAccount(recovery.publicKey()),
   ]);
 
-  onProgress("Generating NIST FIPS 204 ML-DSA-44 post-quantum guardian keypair (1,312 B pk)...");
-  const pq = generateMlDsa44Keypair();
+  onProgress(
+    `Generating ${preset.roles.length}× ${spec.name} (${spec.nistLevel}, ${spec.pkBytes.toLocaleString("en-US")} B pk) guardian keys...`
+  );
+  const guardians: GuardianKeyEntry[] = preset.roles.map((role, index) => {
+    const kp = generateMlDsaKeypair(preset.alg);
+    return {
+      index,
+      role,
+      publicKeyHex: kp.publicKeyHex,
+      secretKeyHex: kp.secretKeyHex,
+    };
+  });
+
   const hotSigner: TxSigner = { type: "keypair", keypair: hot };
 
-  onProgress("Creating multi-envelope QuantumVault on Stellar Testnet (Protocol 30)...");
-  const v = await createVaultOnChain(hotSigner, hot.publicKey(), pq.publicKeyHex, 90);
+  onProgress(
+    `Deploying ${preset.threshold}-of-${guardians.length} ${spec.name} QuantumVault on Stellar Testnet (Protocol 30)...`
+  );
+  const v = await createVaultOnChain(
+    hotSigner,
+    hot.publicKey(),
+    preset.alg,
+    guardians.map((g) => g.publicKeyHex),
+    preset.threshold,
+    90
+  );
   audits.unshift({
     id: crypto.randomUUID(),
     action: "create_vault",
     capTag: "PROTOCOL 30",
-    detail: `Vault #${v.vaultId} initialized · 90s timelock · ML-DSA-44 guardian bound`,
+    detail: `Vault #${v.vaultId} initialized · ${preset.threshold}-of-${guardians.length} ${spec.name} quorum · 90s timelock`,
     txHash: v.hash,
     timestamp: Date.now(),
-    meta: "1,312 B ML-DSA-44 pk",
+    meta: `${guardians.length}× ${spec.pkBytes.toLocaleString("en-US")} B pk`,
     telemetry: v.telemetry,
   });
 
@@ -909,13 +1287,14 @@ export async function launchOneClickSandbox(
   return {
     keys: {
       vaultId: v.vaultId,
+      pqAlgorithm: preset.alg,
+      pqThreshold: preset.threshold,
       hotSecret: hot.secret(),
       hotPublic: hot.publicKey(),
       vendorPublic: vendor.publicKey(),
       recoverySecret: recovery.secret(),
       recoveryPublic: recovery.publicKey(),
-      pqPublicKeyHex: pq.publicKeyHex,
-      pqSecretKeyHex: pq.secretKeyHex,
+      guardians,
     },
     audits,
   };

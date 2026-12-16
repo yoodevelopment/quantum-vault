@@ -14,7 +14,9 @@ import {
   PQ_CONTEXT_LABEL,
   decodeMuxedContractAddress,
   encodeMuxedContractAddress,
-  generateMlDsa44Keypair,
+  generateMlDsaKeypair,
+  getPqSpec,
+  signMlDsa,
   signPayloadHex,
   verifyPayloadHex,
 } from "./index.mjs";
@@ -27,16 +29,16 @@ const ANCHOR_ACCOUNT =
   "GBZRSPDBL3W5TXPWQSPBPBHY5MW7SLMTSQQNK5PAT3ZMD6DTQ62XLB32";
 
 function usage() {
-  console.log(`QuantumVault CLI v0.3 (Stellar Protocol 30 "Bell")
+  console.log(`QuantumVault CLI v1.0 (Stellar Protocol 30 "Bell" · CAP-84 + CAP-87)
 
 Usage:
-  node sdk/cli.mjs inspect <vault_id>                       Fetch live on-chain vault, CAP-84 W... envelopes & withdrawals
-  node sdk/cli.mjs encode <envelope_id>                     Encode a CAP-84 W... Muxed Contract Address
-  node sdk/cli.mjs decode <W...address>                     Decode a CAP-84 W... address into C... contract + u64 ID
-  node sdk/cli.mjs keygen [--out guardian.json]             Generate an offline NIST FIPS 204 ML-DSA-44 guardian keypair
-  node sdk/cli.mjs sign <payload_hex> --keyfile <file>      Air-gapped offline ML-DSA-44 signing (returns 2,420 B hex sig)
-  node sdk/cli.mjs sign <payload_hex> --secret <sk_hex>     Air-gapped offline ML-DSA-44 signing with raw secret key hex
-  node sdk/cli.mjs benchmark [vault_id]                     Measure live Protocol 30 Soroban CPU & fee telemetry via RPC`);
+  node sdk/cli.mjs inspect <vault_id>                                 Fetch live on-chain vault, M-of-N ML-DSA quorum & W... envelopes
+  node sdk/cli.mjs encode <envelope_id>                               Encode a CAP-84 W... Muxed Contract Address
+  node sdk/cli.mjs decode <W...address>                               Decode a CAP-84 W... address into C... contract + u64 ID
+  node sdk/cli.mjs keygen [--alg 44|65|87] [--out guardian.json]      Generate offline NIST FIPS 204 ML-DSA guardian keypair
+  node sdk/cli.mjs sign <payload_hex> --keyfile <file>                Air-gapped offline ML-DSA signing (zero network calls)
+  node sdk/cli.mjs sign <payload_hex> --secret <sk_hex> [--alg 65]    Air-gapped offline ML-DSA signing with raw secret key hex
+  node sdk/cli.mjs benchmark                                          Run live Protocol 30 RPC benchmark across ML-DSA-44 / 65 / 87`);
 }
 
 function fmtXlm(stroops) {
@@ -49,13 +51,11 @@ function extractSimMetrics(sim) {
   const built = sim.transactionData?.build?.();
   const res = built?.resources ?? {};
   const instructions = Number(res.instructions ?? 0);
-  const diskReadBytes = Number(res.disk_read_bytes ?? res.diskReadBytes ?? 0);
-  const writeBytes = Number(res.write_bytes ?? res.writeBytes ?? 0);
-  const minResourceFeeStroops = Number(sim.minResourceFee ?? built?.resource_fee ?? 0);
+  const minResourceFeeStroops = Number(
+    sim.minResourceFee ?? built?.resource_fee ?? 0
+  );
   return {
     instructions,
-    diskReadBytes,
-    writeBytes,
     minResourceFeeStroops,
     minResourceFeeXlm: (minResourceFeeStroops / 1e7).toFixed(6),
   };
@@ -95,16 +95,25 @@ async function cmdInspect(idArg) {
   const vault = vaultRes.value;
   const envelopes = envelopesRes.value;
   const withdrawals = withdrawalsRes.value;
+  const spec = getPqSpec(Number(vault.pq_algorithm));
 
-  const pkHex = Buffer.from(vault.pq_public_key).toString("hex");
-  console.log(`\n=== QuantumVault #${vault.id} (Stellar Testnet Protocol 30) ===`);
+  console.log(`\n=== QuantumVault #${vault.id} (Stellar Protocol 30 v1.0) ===`);
   console.log(`Contract:    ${CONTRACT_ID}`);
-  console.log(`Status:      ${vault.frozen ? "FROZEN (ML-DSA-44)" : "ACTIVE"}`);
+  console.log(`Status:      ${vault.frozen ? "FROZEN (PQ)" : "ACTIVE"}`);
   console.log(`Hot Owner:   ${vault.owner}`);
   console.log(`Timelock:    ${vault.timelock_secs}s`);
+  console.log(`PQ Scheme:   ${spec.name} (${spec.nistLevel} · ${spec.hostFn})`);
+  console.log(`PQ Quorum:   ${vault.pq_threshold}-of-${vault.pq_guardians.length} guardians`);
   console.log(`PQ Nonce:    #${vault.pq_nonce}`);
-  console.log(`ML-DSA-44:   0x${pkHex.slice(0, 32)}...${pkHex.slice(-16)} (${vault.pq_public_key.length} bytes)`);
   console.log(`Context:     ${PQ_CONTEXT_LABEL}`);
+
+  console.log(`\n--- Post-Quantum Guardians (${vault.pq_guardians.length}) ---`);
+  vault.pq_guardians.forEach((pk, idx) => {
+    const hex = Buffer.from(pk).toString("hex");
+    console.log(
+      `  Guardian #${idx}: 0x${hex.slice(0, 28)}...${hex.slice(-16)} (${pk.length} bytes)`
+    );
+  });
 
   console.log(`\n--- CAP-84 Muxed Envelopes (${envelopes.length}) ---`);
   for (const e of envelopes) {
@@ -125,15 +134,19 @@ async function cmdInspect(idArg) {
 }
 
 function cmdKeygen(args) {
+  const algIdx = args.indexOf("--alg");
+  const alg = algIdx >= 0 ? Number(args[algIdx + 1]) : 44;
+  const spec = getPqSpec(alg);
   const outIdx = args.indexOf("--out");
   const outFile = outIdx >= 0 ? args[outIdx + 1] : null;
+
   const t0 = performance.now();
-  const { publicKey, secretKey } = generateMlDsa44Keypair();
+  const { publicKey, secretKey } = generateMlDsaKeypair(spec.code);
   const elapsedMs = (performance.now() - t0).toFixed(2);
   const pkHex = Buffer.from(publicKey).toString("hex");
   const skHex = Buffer.from(secretKey).toString("hex");
 
-  console.log(`Algorithm:   ML-DSA-44 (NIST FIPS 204 / Stellar CAP-87)`);
+  console.log(`Algorithm:   ${spec.name} (${spec.nistLevel} · CAP-87 ${spec.hostFn})`);
   console.log(`Context:     ${PQ_CONTEXT_LABEL}`);
   console.log(`Keygen Time: ${elapsedMs} ms`);
   console.log(`Public Key:  ${publicKey.length} bytes (0x${pkHex.slice(0, 32)}...${pkHex.slice(-16)})`);
@@ -141,8 +154,9 @@ function cmdKeygen(args) {
 
   if (outFile) {
     const bundle = {
-      format: "quantum-vault-guardian-v1",
-      algorithm: "ML-DSA-44 (NIST FIPS 204)",
+      format: "quantum-vault-guardian-v2",
+      algorithm: spec.name,
+      pqAlgorithm: spec.code,
       domainContext: PQ_CONTEXT_LABEL,
       createdAt: new Date().toISOString(),
       pqPublicKeyHex: pkHex,
@@ -156,10 +170,14 @@ function cmdKeygen(args) {
 function cmdSign(args) {
   const payloadHex = args[0];
   if (!payloadHex) {
-    throw new Error("Missing <payload_hex>. Copy the canonical payload hex from the QuantumVault Console.");
+    throw new Error(
+      "Missing <payload_hex>. Copy the canonical payload hex from the QuantumVault Console."
+    );
   }
   let secretKeyHex = null;
   let publicKeyHex = null;
+  const algIdx = args.indexOf("--alg");
+  let alg = algIdx >= 0 ? Number(args[algIdx + 1]) : 44;
 
   const keyfileIdx = args.indexOf("--keyfile");
   const secretIdx = args.indexOf("--secret");
@@ -167,66 +185,59 @@ function cmdSign(args) {
     const parsed = JSON.parse(readFileSync(args[keyfileIdx + 1], "utf8"));
     secretKeyHex = parsed.pqSecretKeyHex;
     publicKeyHex = parsed.pqPublicKeyHex || null;
+    if (parsed.pqAlgorithm) alg = Number(parsed.pqAlgorithm);
   } else if (secretIdx >= 0 && args[secretIdx + 1]) {
     secretKeyHex = args[secretIdx + 1];
   } else {
-    throw new Error("Provide --keyfile <guardian.json> or --secret <2560-byte-hex>");
+    throw new Error("Provide --keyfile <guardian.json> or --secret <hex>");
   }
 
+  const spec = getPqSpec(alg);
   const t0 = performance.now();
-  const sigHex = signPayloadHex(payloadHex, secretKeyHex);
+  const sigHex = signPayloadHex(payloadHex, secretKeyHex, spec.code);
   const signMs = (performance.now() - t0).toFixed(2);
-  const sigBytes = sigHex.length / 2;
 
-  console.log(`\n=== Air-Gapped ML-DSA-44 Signature (Zero Network Calls) ===`);
-  console.log(`Algorithm:      NIST FIPS 204 ML-DSA-44 (CAP-87)`);
+  console.log(`\n=== Air-Gapped ${spec.name} Signature (Zero Network Calls) ===`);
+  console.log(`Algorithm:      ${spec.name} (${spec.nistLevel} · CAP-87 ${spec.hostFn})`);
   console.log(`Domain Context: ${PQ_CONTEXT_LABEL}`);
   console.log(`Payload Bytes:  ${payloadHex.replace(/^0x/, "").length / 2} bytes`);
-  console.log(`Signature Size: ${sigBytes.toLocaleString("en-US")} bytes (${signMs} ms)`);
+  console.log(`Signature Size: ${(sigHex.length / 2).toLocaleString("en-US")} bytes (${signMs} ms)`);
   if (publicKeyHex) {
-    const selfOk = verifyPayloadHex(sigHex, payloadHex, publicKeyHex);
+    const selfOk = verifyPayloadHex(sigHex, payloadHex, publicKeyHex, spec.code);
     console.log(`Local Verify:   ${selfOk ? "PASS" : "FAIL"}`);
   }
   console.log(`\nSignature Hex (paste into QuantumVault Air-Gapped Relayer):\n${sigHex}\n`);
 }
 
-async function cmdBenchmark(idArg) {
-  const vaultId = BigInt(idArg || "1");
+async function cmdBenchmark() {
   const server = new rpc.Server(RPC_URL);
   const contract = new Contract(CONTRACT_ID);
   const account = await server.getAccount(ANCHOR_ACCOUNT);
-  const arg = [nativeToScVal(vaultId, { type: "u64" })];
+  const testMsg = new TextEncoder().encode("BENCH:quantum-vault-protocol-30");
 
-  const [vRes, eRes, wRes] = await Promise.all([
-    simRead(server, contract, account, "get_vault", arg),
-    simRead(server, contract, account, "get_vault_envelopes", arg),
-    simRead(server, contract, account, "get_vault_withdrawals", arg),
-  ]);
-
-  // Also benchmark client-side ML-DSA-44 keygen + sign + verify
-  const k0 = performance.now();
-  const { publicKey, secretKey } = generateMlDsa44Keypair();
-  const keygenMs = performance.now() - k0;
-
-  const s0 = performance.now();
-  const sigHex = signPayloadHex("50414e49433a00000000000000010000000000000000", Buffer.from(secretKey).toString("hex"));
-  const signMs = performance.now() - s0;
-
-  const v0 = performance.now();
-  const verified = verifyPayloadHex(sigHex, "50414e49433a00000000000000010000000000000000", Buffer.from(publicKey).toString("hex"));
-  const verifyMs = performance.now() - v0;
-
-  console.log(`\n=== QuantumVault Protocol 30 Telemetry Benchmark ===`);
-  console.log(`RPC: ${RPC_URL}`);
+  console.log(`\n=== Live Stellar Protocol 30 (CAP-87) ML-DSA-44 / 65 / 87 Benchmark ===`);
+  console.log(`RPC:      ${RPC_URL}`);
   console.log(`Contract: ${CONTRACT_ID}\n`);
-  console.log(`On-Chain Read Simulation (Vault #${vaultId}):`);
-  console.log(`  get_vault             -> ${vRes.metrics.instructions.toLocaleString("en-US")} CPU insns | ${vRes.metrics.minResourceFeeXlm} XLM`);
-  console.log(`  get_vault_envelopes   -> ${eRes.metrics.instructions.toLocaleString("en-US")} CPU insns | ${eRes.metrics.minResourceFeeXlm} XLM`);
-  console.log(`  get_vault_withdrawals -> ${wRes.metrics.instructions.toLocaleString("en-US")} CPU insns | ${wRes.metrics.minResourceFeeXlm} XLM`);
-  console.log(`\nClient-Side NIST FIPS 204 ML-DSA-44 (@noble/post-quantum):`);
-  console.log(`  keygen (1,312 B pk)   -> ${keygenMs.toFixed(2)} ms`);
-  console.log(`  sign   (2,420 B sig)  -> ${signMs.toFixed(2)} ms`);
-  console.log(`  verify (local check)  -> ${verifyMs.toFixed(2)} ms (${verified ? "PASS" : "FAIL"})\n`);
+
+  for (const code of [44, 65, 87]) {
+    const spec = getPqSpec(code);
+    const { publicKey, secretKey } = generateMlDsaKeypair(code);
+    const t0 = performance.now();
+    const sig = signMlDsa(code, testMsg, secretKey);
+    const signMs = performance.now() - t0;
+
+    const res = await simRead(server, contract, account, "bench_verify_pq", [
+      nativeToScVal(code, { type: "u32" }),
+      nativeToScVal(Buffer.from(publicKey), { type: "bytes" }),
+      nativeToScVal(Buffer.from(testMsg), { type: "bytes" }),
+      nativeToScVal(Buffer.from(sig), { type: "bytes" }),
+    ]);
+
+    console.log(
+      `  ${spec.name} (${spec.nistLevel.padEnd(23)}) | pk=${spec.pkBytes}B | sig=${spec.sigBytes}B | sign=${signMs.toFixed(1)}ms | on-chain=${(res.metrics.instructions / 1e6).toFixed(2)}M CPU | fee=${res.metrics.minResourceFeeXlm} XLM | ok=${res.value}`
+    );
+  }
+  console.log("");
 }
 
 async function main() {
@@ -264,7 +275,7 @@ async function main() {
     return;
   }
   if (cmd === "benchmark") {
-    await cmdBenchmark(rest[0]);
+    await cmdBenchmark();
     return;
   }
   usage();
