@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630" fill="none">
+  <rect width="1200" height="630" fill="#09090B"/>
+  <!-- Subtle architectural grid -->
+  <g stroke="#FFFFFF" stroke-opacity="0.04" stroke-width="1">
+    <line x1="80" y1="0" x2="80" y2="630"/>
+    <line x1="600" y1="0" x2="600" y2="630"/>
+    <line x1="1120" y1="0" x2="1120" y2="630"/>
+    <line x1="0" y1="90" x2="1200" y2="90"/>
+    <line x1="0" y1="540" x2="1200" y2="540"/>
+  </g>
+
+  <!-- Status Pill -->
+  <rect x="80" y="108" width="352" height="34" rx="17" fill="#111114" stroke="#FFFFFF" stroke-opacity="0.12"/>
+  <circle cx="102" cy="125" r="4.5" fill="#10B981"/>
+  <text x="118" y="130" fill="#D4D4D8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" letter-spacing="0.4">STELLAR PROTOCOL 30 · BELL · TESTNET</text>
+
+  <!-- Main Title -->
+  <text x="80" y="232" fill="#FAFAFA" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="68" font-weight="700" letter-spacing="-2">QuantumVault</text>
+  <text x="80" y="286" fill="#A1A1AA" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="28" font-weight="400">Post-quantum treasury vaults with muxed envelopes &amp; timelock recovery.</text>
+
+  <!-- 3 Pillar Cards -->
+  <g transform="translate(80, 344)">
+    <rect x="0" y="0" width="332" height="156" rx="12" fill="#111114" stroke="#FFFFFF" stroke-opacity="0.1"/>
+    <text x="24" y="34" fill="#10B981" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12">01 / CAP-84</text>
+    <text x="24" y="68" fill="#FAFAFA" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="20" font-weight="600">W... Muxed Envelopes</text>
+    <text x="24" y="100" fill="#A1A1AA" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="14">One Soroban vault routes deposits</text>
+    <text x="24" y="122" fill="#A1A1AA" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="14">into isolated budgets via W... strkeys.</text>
+  </g>
+
+  <g transform="translate(434, 344)">
+    <rect x="0" y="0" width="332" height="156" rx="12" fill="#111114" stroke="#FFFFFF" stroke-opacity="0.1"/>
+    <text x="24" y="34" fill="#F59E0B" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12">02 / TIMELOCK GUARD</text>
+    <text x="24" y="68" fill="#FAFAFA" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="20" font-weight="600">PQ-Locked Spend Caps</text>
+    <text x="24" y="100" fill="#A1A1AA" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="14">Hot-key drains above cap are trapped</text>
+    <text x="24" y="122" fill="#A1A1AA" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="14">on-chain; hot keys cannot raise caps.</text>
+  </g>
+
+  <g transform="translate(788, 344)">
+    <rect x="0" y="0" width="332" height="156" rx="12" fill="#111114" stroke="#FFFFFF" stroke-opacity="0.1"/>
+    <text x="24" y="34" fill="#10B981" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12">03 / CAP-87 · FIPS 204</text>
+    <text x="24" y="68" fill="#FAFAFA" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="20" font-weight="600">Native ML-DSA-44</text>
+    <text x="24" y="100" fill="#A1A1AA" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="14">2,420-byte post-quantum kill-switch</text>
+    <text x="24" y="122" fill="#A1A1AA" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="14">cancels theft &amp; rotates compromised keys.</text>
+  </g>
+
+  <!-- Footer Contract Proof Strip -->
+  <text x="80" y="576" fill="#71717A" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13">CONTRACT v0.2: CAZNS5YB7LZ4KV43UVOE3L2432GO43Q3W576LG5RXWWH2IAFFJPTEBFH</text>
+  <text x="1120" y="576" text-anchor="end" fill="#71717A" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13">STELLAR HACKS: FULL ORBIT 2026</text>
+</svg>

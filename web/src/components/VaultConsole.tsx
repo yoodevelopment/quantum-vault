@@ -848,12 +848,12 @@ export function VaultConsole() {
                 rotates ownership natively on-chain.
               </p>
 
-              <div className="mt-8 flex flex-wrap items-center gap-3">
+              <div className="mt-8 flex flex-col items-stretch gap-3 sm:flex-row sm:flex-wrap sm:items-center">
                 <button
                   type="button"
                   onClick={handleLaunchSandbox}
                   disabled={Boolean(busyLabel)}
-                  className="inline-flex items-center gap-2 rounded-lg bg-zinc-100 px-5 py-3 text-sm font-medium text-zinc-950 transition-colors hover:bg-white disabled:opacity-50"
+                  className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-zinc-100 px-5 py-3 text-sm font-medium text-zinc-950 transition-colors hover:bg-white disabled:opacity-50 sm:w-auto"
                 >
                   <Zap className="h-4 w-4" strokeWidth={1.5} />
                   <span>Launch 1-Click Testnet Sandbox</span>
@@ -863,7 +863,7 @@ export function VaultConsole() {
                   type="button"
                   onClick={handleConnectFreighter}
                   disabled={Boolean(busyLabel)}
-                  className="inline-flex items-center gap-2 rounded-lg border border-white/[0.12] bg-[#111114] px-4 py-3 text-sm text-zinc-200 transition-colors hover:border-white/[0.22] hover:bg-[#16161B] disabled:opacity-50"
+                  className="inline-flex w-full items-center justify-center gap-2 rounded-lg border border-white/[0.12] bg-[#111114] px-4 py-3 text-sm text-zinc-200 transition-colors hover:border-white/[0.22] hover:bg-[#16161B] disabled:opacity-50 sm:w-auto"
                 >
                   <Wallet className="h-4 w-4 text-zinc-400" strokeWidth={1.5} />
                   <span>Connect Freighter / Varial</span>
@@ -936,12 +936,12 @@ export function VaultConsole() {
                   </div>
 
                   <div className="py-4">
-                    <div className="flex items-center justify-between">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="font-mono text-xs text-zinc-200">
-                        02 / PQ-Locked Caps + Timelock Queue
+                        02 / PQ-Locked Caps + Timelock
                       </span>
-                      <span className="rounded bg-[#18181B] px-2 py-0.5 font-mono text-[11px] text-zinc-400">
-                        Hot key cannot raise cap
+                      <span className="shrink-0 rounded bg-[#18181B] px-2 py-0.5 font-mono text-[11px] text-zinc-400">
+                        ML-DSA cap guard
                       </span>
                     </div>
                     <p className="mt-1.5 text-xs leading-relaxed text-zinc-400">
@@ -997,7 +997,7 @@ export function VaultConsole() {
                       : `Read-Only Inspector (Vault #${vault.id})`}
                 </span>
               </div>
-              <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
+              <div className="flex flex-wrap gap-2 sm:grid sm:grid-cols-5">
                 {[
                   { label: "1. W... Deposit", done: stepDoneDeposit },
                   { label: "2. Instant Spend", done: stepDoneInstant },
@@ -1019,14 +1019,14 @@ export function VaultConsole() {
                       }`}
                       strokeWidth={1.5}
                     />
-                    <span className="truncate">{s.label}</span>
+                    <span className="whitespace-nowrap">{s.label}</span>
                   </div>
                 ))}
               </div>
             </div>
 
             {/* Vault Telemetry Row */}
-            <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
               <div className="rounded-xl border border-white/[0.08] bg-[#111114] p-4 sm:p-5">
                 <p className="font-mono text-[11px] uppercase tracking-wider text-zinc-500">
                   Vault #{vault.id} Balance
@@ -1108,10 +1108,9 @@ export function VaultConsole() {
                       Vault Frozen by ML-DSA-44 Post-Quantum Guardian
                     </h2>
                     <p className="mt-1 text-xs leading-relaxed text-red-200/80">
-                      All hot-key operations are blocked on-chain. Sign a
-                      recovery rotation with your ML-DSA-44 key (nonce #
-                      {vault.pqNonce}) to transfer ownership to your safe
-                      recovery wallet and resume operations.
+                      {isReadOnly
+                        ? `Vault #${vault.id} is frozen on-chain by its ML-DSA-44 guardian (nonce #${vault.pqNonce}). Switch to the 1-Click Testnet Sandbox to test live ML-DSA-44 unfreeze and owner key rotation.`
+                        : `All hot-key operations are blocked on-chain. Sign a recovery rotation with your ML-DSA-44 key (nonce #${vault.pqNonce}) to transfer ownership to your safe recovery wallet and resume operations.`}
                     </p>
                   </div>
                 </div>
@@ -1293,7 +1292,8 @@ export function VaultConsole() {
                                 <p className="font-mono text-[11px] tabular-nums text-zinc-500">
                                   Instant cap:{" "}
                                   {formatXlm(envItem.spendLimitStroops)} XLM ·
-                                  Spent: {formatXlm(envItem.totalSpentStroops)}
+                                  Spent: {formatXlm(envItem.totalSpentStroops)}{" "}
+                                  XLM
                                 </p>
                               </div>
                             </div>
@@ -1305,11 +1305,11 @@ export function VaultConsole() {
                                   CAP-84 Muxed Contract StrKey Breakdown
                                 </p>
                                 <div className="mt-1.5 space-y-1 text-zinc-300">
-                                  <div className="break-all">
+                                  <div className="overflow-x-auto whitespace-nowrap">
                                     <span className="text-zinc-500">W-Address: </span>
                                     {envItem.muxedWAddress}
                                   </div>
-                                  <div className="break-all">
+                                  <div className="overflow-x-auto whitespace-nowrap">
                                     <span className="text-zinc-500">Contract (C...): </span>
                                     {decoded.contractId}
                                   </div>
@@ -1688,42 +1688,51 @@ export function VaultConsole() {
                   {/* Interactive Cryptographic Proof Lab */}
                   {!isReadOnly && pqSecretHex && (
                     <div className="mt-4 space-y-2.5 border-t border-white/[0.06] pt-4">
-                      <div className="flex flex-wrap gap-2">
+                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                         <button
                           type="button"
                           disabled={Boolean(busyLabel)}
                           onClick={handleTestForgedSignature}
-                          className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-md border border-white/[0.12] bg-[#18181B] px-3 py-2 font-mono text-xs text-zinc-200 transition-colors hover:border-white/[0.24] disabled:opacity-40"
+                          className="inline-flex items-center justify-center gap-1.5 rounded-md border border-white/[0.12] bg-[#18181B] px-3 py-2 font-mono text-xs text-zinc-200 transition-colors hover:border-white/[0.24] disabled:opacity-40"
                         >
                           <ShieldAlert
-                            className="h-3.5 w-3.5 text-amber-400"
+                            className="h-3.5 w-3.5 shrink-0 text-amber-400"
                             strokeWidth={1.5}
                           />
-                          <span>Test Forged ML-DSA Sig</span>
+                          <span>Test Forged Sig</span>
                         </button>
 
-                        {!vault.frozen && (
+                        {!vault.frozen ? (
                           <button
                             type="button"
                             disabled={Boolean(busyLabel)}
                             onClick={handlePqPanicFreezeVault}
                             className="inline-flex items-center justify-center gap-1.5 rounded-md border border-red-500/35 bg-red-950/30 px-3 py-2 font-mono text-xs text-red-200 transition-colors hover:border-red-400/60 disabled:opacity-40"
                           >
-                            <Lock className="h-3.5 w-3.5" strokeWidth={1.5} />
+                            <Lock
+                              className="h-3.5 w-3.5 shrink-0"
+                              strokeWidth={1.5}
+                            />
                             <span>Panic Freeze</span>
                           </button>
+                        ) : (
+                          <div className="inline-flex items-center justify-center rounded-md border border-red-500/20 bg-red-950/15 px-3 py-2 font-mono text-xs text-red-300">
+                            Vault Locked
+                          </div>
                         )}
                       </div>
 
                       {forgedProof && (
                         <div className="rounded-lg border border-emerald-500/30 bg-emerald-950/20 p-3 font-mono text-[11px]">
-                          <div className="flex items-center justify-between text-emerald-300">
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-emerald-300">
                             <span className="font-semibold">
                               {forgedProof.rejected
-                                ? "VERIFIED: 1-bit forgery rejected by Stellar Protocol 30"
+                                ? "VERIFIED: 1-bit forgery rejected"
                                 : "Unexpected acceptance"}
                             </span>
-                            <span>{forgedProof.flippedByteHex}</span>
+                            <span className="shrink-0 whitespace-nowrap rounded bg-emerald-950/60 px-1.5 py-0.5 text-[10px]">
+                              {forgedProof.flippedByteHex}
+                            </span>
                           </div>
                           <p className="mt-1.5 break-all text-[10px] leading-relaxed text-zinc-400">
                             RPC Host Trap: {forgedProof.rpcError.slice(0, 220)}

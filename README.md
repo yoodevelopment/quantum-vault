@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/banner.svg" alt="QuantumVault — Post-Quantum Treasury on Stellar Protocol 30" width="100%" />
+</p>
+
 # QuantumVault — Post-Quantum Treasury & Muxed Envelopes on Stellar Protocol 30 ("Bell")
 
 > **Built for Stellar Hacks: Full Orbit (December 2026).**  
@@ -44,6 +48,10 @@ Crypto teams, DAOs, and startups face two acute treasury security threats:
 
 ## Architecture
 
+<p align="center">
+  <img src="assets/architecture.svg" alt="QuantumVault On-Chain Defense Architecture" width="100%" />
+</p>
+
 ```text
 quantum-vault/
 ├── contracts/quantum-vault/   # Soroban Rust smart contract (soroban-sdk 30.0.0, 24.5 KB WASM)
@@ -87,9 +95,19 @@ cargo test
 stellar contract build
 ```
 
-### 3. Run Reusable SDK Unit Tests
+### 3. Run Reusable SDK Unit Tests & Live Inspection CLI
 ```bash
 cd sdk && npm install && npm test
+
+# Inspect live on-chain Vault #1 directly from your terminal
+node cli.mjs inspect 1
+
+# Encode / decode CAP-84 W... Muxed Contract Addresses
+node cli.mjs encode 1
+node cli.mjs decode WAZNS5YB7LZ4KV43UVOE3L2432GO43Q3W576LG5RXWWH2IAFFJPTEAAAAAAAAAAAAG4QK
+
+# Generate a fresh NIST FIPS 204 ML-DSA-44 guardian keypair
+node cli.mjs keygen
 ```
 
 ### 4. Run the Live 9-Transaction Testnet E2E Verifier

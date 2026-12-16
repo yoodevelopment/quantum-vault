@@ -5,6 +5,9 @@
   "type": "module",
   "main": "./index.mjs",
   "types": "./index.d.ts",
+  "bin": {
+    "quantum-vault": "./cli.mjs"
+  },
   "license": "MIT",
   "scripts": {
     "test": "node --test test.mjs"
