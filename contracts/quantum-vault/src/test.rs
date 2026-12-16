@@ -335,3 +335,165 @@ fn test_ml_dsa_replay_attack_panics() {
     // Replaying the exact same valid ML-DSA-44 signature MUST panic!
     client.pq_emergency_freeze_vault(&vault_id, &panic_sig);
 }
+
+#[test]
+#[should_panic]
+fn test_cross_vault_signature_replay_panics() {
+    let (env, _contract_id, client, token_id, _tc, _sac, owner, _other) = setup_env();
+    let (sk, pk) = setup_pq_keys(&env);
+
+    // Two distinct vaults sharing the same ML-DSA-44 guardian key
+    let vault1 = client.create_vault(&owner, &token_id, &pk, &60);
+    let vault2 = client.create_vault(&owner, &token_id, &pk, &60);
+    assert_eq!(vault1, 1);
+    assert_eq!(vault2, 2);
+
+    // Signature bound to vault_id=1 MUST panic if replayed against vault_id=2
+    let panic_v1_msg = make_panic_msg(vault1, 0);
+    let panic_v1_sig = sign_pq(&env, &sk, &panic_v1_msg);
+    client.pq_emergency_freeze_vault(&vault2, &panic_v1_sig);
+}
+
+#[test]
+#[should_panic]
+fn test_wrong_domain_context_signature_panics() {
+    let (env, _contract_id, client, token_id, _tc, _sac, owner, _other) = setup_env();
+    let (sk, pk) = setup_pq_keys(&env);
+
+    let vault_id = client.create_vault(&owner, &token_id, &pk, &60);
+    let panic_msg = make_panic_msg(vault_id, 0);
+    // Signed with wrong domain context instead of PQ_CONTEXT ("quantum-vault:v1:testnet")
+    let wrong_ctx_sig = sk
+        .try_sign(&panic_msg, b"quantum-vault:v1:mainnet")
+        .expect("sign failed");
+    let sig = BytesN::from_array(&env, &wrong_ctx_sig);
+
+    client.pq_emergency_freeze_vault(&vault_id, &sig);
+}
+
+#[test]
+fn test_timelock_exact_boundary_and_double_execute_rejected() {
+    let (env, contract_id, client, token_id, token_client, _sac, owner, vendor) = setup_env();
+    let (_sk, pk) = setup_pq_keys(&env);
+
+    let vault_id = client.create_vault(&owner, &token_id, &pk, &60);
+    let env_id = client.create_envelope(&vault_id, &String::from_str(&env, "Vendor"), &100);
+    client.deposit_muxed(&owner, &MuxedAddress::new(contract_id, env_id), &1_000);
+
+    let res = client.spend(&env_id, &vendor, &400);
+    assert_eq!(res, SpendResult::Queued(1));
+
+    // At unlock_at - 1 (59s elapsed): MUST still reject
+    env.ledger().with_mut(|li| {
+        li.timestamp += 59;
+    });
+    assert_eq!(
+        client.try_execute_withdrawal(&1),
+        Err(Ok(VaultError::TimelockNotExpired))
+    );
+
+    // At exact unlock_at (60s elapsed): MUST succeed
+    env.ledger().with_mut(|li| {
+        li.timestamp += 1;
+    });
+    let executed = client.execute_withdrawal(&1);
+    assert_eq!(executed.status, WithdrawalStatus::Executed);
+    assert_eq!(token_client.balance(&vendor), 400);
+
+    // Second execution MUST fail with WithdrawalAlreadyFinalized
+    assert_eq!(
+        client.try_execute_withdrawal(&1),
+        Err(Ok(VaultError::WithdrawalAlreadyFinalized))
+    );
+}
+
+#[test]
+fn test_frozen_vault_blocks_execution_even_after_timelock_expires() {
+    let (env, contract_id, client, token_id, token_client, _sac, owner, attacker) = setup_env();
+    let (sk, pk) = setup_pq_keys(&env);
+
+    let vault_id = client.create_vault(&owner, &token_id, &pk, &60);
+    let env_id = client.create_envelope(&vault_id, &String::from_str(&env, "Treasury"), &100);
+    client.deposit_muxed(&owner, &MuxedAddress::new(contract_id, env_id), &1_000);
+
+    client.spend(&env_id, &attacker, &500);
+
+    // Proactive panic freeze before attacker executes
+    let panic_sig = sign_pq(&env, &sk, &make_panic_msg(vault_id, 0));
+    client.pq_emergency_freeze_vault(&vault_id, &panic_sig);
+
+    // Even after timelock expires, frozen vault MUST block execute_withdrawal
+    env.ledger().with_mut(|li| {
+        li.timestamp += 120;
+    });
+    assert_eq!(
+        client.try_execute_withdrawal(&1),
+        Err(Ok(VaultError::VaultFrozen))
+    );
+    assert_eq!(token_client.balance(&attacker), 0);
+}
+
+#[test]
+fn test_withdrawal_vault_mismatch_rejected() {
+    let (env, contract_id, client, token_id, _tc, _sac, owner, attacker) = setup_env();
+    let (sk, pk) = setup_pq_keys(&env);
+
+    let vault1 = client.create_vault(&owner, &token_id, &pk, &60);
+    let vault2 = client.create_vault(&owner, &token_id, &pk, &60);
+    let env2 = client.create_envelope(&vault2, &String::from_str(&env, "V2 Ops"), &100);
+    client.deposit_muxed(&owner, &MuxedAddress::new(contract_id, env2), &1_000);
+
+    let res = client.spend(&env2, &attacker, &500);
+    assert_eq!(res, SpendResult::Queued(1));
+
+    // Trying to cancel Vault 2's withdrawal via Vault 1 MUST return WithdrawalVaultMismatch
+    let freeze_sig = sign_pq(&env, &sk, &make_action_msg(b"FREEZE:", vault1, 1, 0));
+    assert_eq!(
+        client.try_pq_freeze_and_cancel(&vault1, &1, &freeze_sig),
+        Err(Ok(VaultError::WithdrawalVaultMismatch))
+    );
+}
+
+#[test]
+fn test_multi_envelope_isolation_and_input_validation() {
+    let (env, contract_id, client, token_id, _tc, _sac, owner, vendor) = setup_env();
+    let (_sk, pk) = setup_pq_keys(&env);
+
+    // Invalid timelock bounds rejected (exact boundary: MIN_TIMELOCK_SECS - 1 and MAX_TIMELOCK_SECS + 1)
+    assert_eq!(
+        client.try_create_vault(&owner, &token_id, &pk, &(MIN_TIMELOCK_SECS - 1)),
+        Err(Ok(VaultError::InvalidTimelock))
+    );
+    assert_eq!(
+        client.try_create_vault(&owner, &token_id, &pk, &(MAX_TIMELOCK_SECS + 1)),
+        Err(Ok(VaultError::InvalidTimelock))
+    );
+
+    let vault_id = client.create_vault(&owner, &token_id, &pk, &90);
+
+    // Empty label or non-positive cap rejected
+    assert_eq!(
+        client.try_create_envelope(&vault_id, &String::from_str(&env, ""), &100),
+        Err(Ok(VaultError::InvalidLabel))
+    );
+    assert_eq!(
+        client.try_create_envelope(&vault_id, &String::from_str(&env, "Ops"), &0),
+        Err(Ok(VaultError::InvalidAmount))
+    );
+
+    // Create two isolated envelopes under the same vault contract
+    let env_a = client.create_envelope(&vault_id, &String::from_str(&env, "Cloud Infra"), &50);
+    let env_b = client.create_envelope(&vault_id, &String::from_str(&env, "Contractors"), &200);
+
+    client.deposit_muxed(&owner, &MuxedAddress::new(contract_id.clone(), env_a), &300);
+    client.deposit_muxed(&owner, &MuxedAddress::new(contract_id, env_b), &700);
+
+    // Spending 301 from env_a MUST fail even though contract holds 1,000 total!
+    assert_eq!(
+        client.try_spend(&env_a, &vendor, &301),
+        Err(Ok(VaultError::InsufficientEnvelopeBalance))
+    );
+    assert_eq!(client.get_envelope(&env_a).balance, 300);
+    assert_eq!(client.get_envelope(&env_b).balance, 700);
+    assert_eq!(client.get_vault_envelopes(&vault_id).len(), 2);
+}

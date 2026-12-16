@@ -1,0 +1,52 @@
+name: QuantumVault CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  soroban-contract:
+    name: Soroban Rust Contract (15 Unit Tests)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run Soroban Protocol 30 contract unit tests
+        run: cargo test --manifest-path contracts/quantum-vault/Cargo.toml
+
+  sdk:
+    name: "@quantum-vault/sdk (CAP-84 + CAP-87)"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: sdk/package-lock.json
+      - name: Install & test SDK
+        working-directory: sdk
+        run: |
+          npm ci
+          npm test
+
+  web:
+    name: Next.js 16 Treasury Console
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: web/package-lock.json
+      - name: Typecheck, lint, and build web console
+        working-directory: web
+        run: |
+          npm ci
+          npx tsc --noEmit
+          npm run lint
+          npm run build

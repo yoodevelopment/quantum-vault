@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { StrKey } from "@stellar/stellar-sdk";
 import { ml_dsa44 } from "@noble/post-quantum/ml-dsa.js";
 
@@ -115,6 +116,25 @@ export function buildPanicMessage(vaultId, nonce) {
   );
 }
 
+export function buildGuardianRotateMessage(vaultId, nonce, newPqPublicKey) {
+  const pkBytes =
+    typeof newPqPublicKey === "string"
+      ? Buffer.from(newPqPublicKey.replace(/^0x/, ""), "hex")
+      : Buffer.from(newPqPublicKey);
+  if (pkBytes.length !== 1312) {
+    throw new Error(`Expected 1312-byte ML-DSA-44 public key, got ${pkBytes.length}`);
+  }
+  const pkHash = createHash("sha256").update(pkBytes).digest();
+  return new Uint8Array(
+    Buffer.concat([
+      Buffer.from("GUARDIAN:", "utf8"),
+      u64BE(vaultId),
+      u64BE(nonce),
+      pkHash,
+    ])
+  );
+}
+
 export function generateMlDsa44Keypair() {
   return ml_dsa44.keygen();
 }
@@ -130,4 +150,31 @@ export function verifyMlDsa44(
   context = PQ_CONTEXT_BYTES
 ) {
   return ml_dsa44.verify(signature, message, publicKey, { context });
+}
+
+/**
+ * Air-gapped helper: signs a hex-encoded canonical CAP-87 payload offline
+ * using a hex-encoded ML-DSA-44 secret key and returns the 2,420-byte hex signature.
+ */
+export function signPayloadHex(payloadHex, secretKeyHex, context = PQ_CONTEXT_BYTES) {
+  const msg = new Uint8Array(Buffer.from(payloadHex.replace(/^0x/, ""), "hex"));
+  const sk = new Uint8Array(Buffer.from(secretKeyHex.replace(/^0x/, ""), "hex"));
+  const sig = signMlDsa44(msg, sk, context);
+  return Buffer.from(sig).toString("hex");
+}
+
+/**
+ * Air-gapped helper: verifies a hex-encoded 2,420-byte ML-DSA-44 signature
+ * against a hex payload and 1,312-byte public key.
+ */
+export function verifyPayloadHex(
+  signatureHex,
+  payloadHex,
+  publicKeyHex,
+  context = PQ_CONTEXT_BYTES
+) {
+  const sig = new Uint8Array(Buffer.from(signatureHex.replace(/^0x/, ""), "hex"));
+  const msg = new Uint8Array(Buffer.from(payloadHex.replace(/^0x/, ""), "hex"));
+  const pk = new Uint8Array(Buffer.from(publicKeyHex.replace(/^0x/, ""), "hex"));
+  return verifyMlDsa44(sig, msg, pk, context);
 }

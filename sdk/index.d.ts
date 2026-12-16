@@ -44,6 +44,12 @@ export declare function buildPanicMessage(
   nonce: number | bigint
 ): Uint8Array;
 
+export declare function buildGuardianRotateMessage(
+  vaultId: number | bigint,
+  nonce: number | bigint,
+  newPqPublicKey: Uint8Array | string
+): Uint8Array;
+
 export declare function generateMlDsa44Keypair(): {
   publicKey: Uint8Array;
   secretKey: Uint8Array;
@@ -59,5 +65,18 @@ export declare function verifyMlDsa44(
   signature: Uint8Array,
   message: Uint8Array,
   publicKey: Uint8Array,
+  context?: Uint8Array
+): boolean;
+
+export declare function signPayloadHex(
+  payloadHex: string,
+  secretKeyHex: string,
+  context?: Uint8Array
+): string;
+
+export declare function verifyPayloadHex(
+  signatureHex: string,
+  payloadHex: string,
+  publicKeyHex: string,
   context?: Uint8Array
 ): boolean;

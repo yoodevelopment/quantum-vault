@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" fill="none">
+  <rect width="512" height="512" rx="96" fill="#09090B"/>
+  <rect x="24" y="24" width="464" height="464" rx="76" fill="#111114" stroke="#FFFFFF" stroke-opacity="0.1" stroke-width="2"/>
+  <!-- Architectural grid accents -->
+  <g stroke="#FFFFFF" stroke-opacity="0.05" stroke-width="1.5">
+    <line x1="256" y1="24" x2="256" y2="488"/>
+    <line x1="24" y1="256" x2="488" y2="256"/>
+  </g>
+  <!-- Shield / Quantum Vault Emblem -->
+  <path d="M256 108L376 154V258C376 334 324 392 256 416C188 392 136 334 136 258V154L256 108Z" fill="#09090B" stroke="#10B981" stroke-width="10" stroke-linejoin="round"/>
+  <!-- Inner lattice lock geometry -->
+  <circle cx="256" cy="242" r="46" stroke="#FAFAFA" stroke-width="10"/>
+  <circle cx="256" cy="242" r="14" fill="#10B981"/>
+  <line x1="286" y1="274" x2="316" y2="306" stroke="#FAFAFA" stroke-width="10" stroke-linecap="round"/>
+  <!-- Corner P30 indicator -->
+  <circle cx="424" cy="88" r="10" fill="#10B981"/>
+</svg>

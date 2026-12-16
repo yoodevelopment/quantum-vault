@@ -8,7 +8,9 @@ import {
   Check,
   CheckCircle2,
   Clock,
+  Code2,
   Copy,
+  Cpu,
   Download,
   Eye,
   KeyRound,
@@ -16,6 +18,7 @@ import {
   Loader2,
   Lock,
   Plus,
+  Radio,
   RefreshCw,
   RotateCcw,
   Send,
@@ -37,6 +40,10 @@ import {
   type SignerMode,
   type VaultState,
   type WithdrawalState,
+  buildActionMessage,
+  buildPanicMessage,
+  buildRotateMessage,
+  bytesToHex,
   connectFreighterWallet,
   createEnvelopeOnChain,
   createVaultOnChain,
@@ -44,6 +51,8 @@ import {
   depositMuxedOnChain,
   executeWithdrawalOnChain,
   fetchFullVaultState,
+  formatCpuInsns,
+  formatFeeXlm,
   formatXlm,
   generateMlDsa44Keypair,
   launchOneClickSandbox,
@@ -52,11 +61,16 @@ import {
   pqFreezeAndCancelOnChain,
   pqUnfreezeAndRotateOnChain,
   pqUpdateLimitOnChain,
+  relayPreSignedPqFreezeWithdrawalOnChain,
+  relayPreSignedPqPanicFreezeOnChain,
+  relayPreSignedPqRotateOnChain,
   shortenAddress,
+  signMlDsa44Timed,
   spendOnChain,
   stellarExpertTxUrl,
   stellarLabContractUrl,
   testForgedMlDsaSignatureOnChain,
+  verifyMlDsa44Local,
 } from "@/lib/quantumVault";
 
 const STORAGE_KEY = "quantum-vault:sandbox:v2";
@@ -118,6 +132,17 @@ export function VaultConsole() {
 
   // Live forged ML-DSA-44 RPC rejection proof
   const [forgedProof, setForgedProof] = useState<ForgedProofState | null>(null);
+
+  // Air-gapped cold signer / permissionless relayer drawer
+  const [showAirGap, setShowAirGap] = useState(false);
+  const [airGapAction, setAirGapAction] = useState<"panic" | "rotate" | "freeze">(
+    "panic"
+  );
+  const [airGapSigHex, setAirGapSigHex] = useState("");
+  const [airGapSignMs, setAirGapSignMs] = useState<number | null>(null);
+
+  // Collapsible SDK & CLI integration drawer
+  const [showSdkPanel, setShowSdkPanel] = useState(false);
 
   useEffect(() => {
     const tick = () => setNowSecs(Math.floor(Date.now() / 1000));
@@ -311,6 +336,7 @@ export function VaultConsole() {
         txHash: created.hash,
         timestamp: Date.now(),
         meta: "1,312 B ML-DSA-44 pk",
+        telemetry: created.telemetry,
       };
       setMode("freighter");
       setFreighterAddress(address);
@@ -391,6 +417,7 @@ export function VaultConsole() {
         detail: `Created '${newEnvLabel.trim()}' (cap ${limitNum} XLM) → ${shortenAddress(res.muxedWAddress, 8, 6)}`,
         txHash: res.hash,
         meta: `Envelope #${res.envelopeId}`,
+        telemetry: res.telemetry,
       });
       await refreshChainState(vault.id, vault.owner);
       setShowNewEnv(false);
@@ -424,6 +451,7 @@ export function VaultConsole() {
         detail: `Routed ${amountXlm} XLM via W... muxed contract address → '${envItem.label}'`,
         txHash: res.hash,
         meta: shortenAddress(envItem.muxedWAddress, 8, 6),
+        telemetry: res.telemetry,
       });
       await refreshChainState(vault.id, vault.owner);
     } catch (err) {
@@ -460,6 +488,7 @@ export function VaultConsole() {
           detail: `${amountXlm} XLM from '${envItem.label}' exceeded cap → queued as Withdrawal #${res.value}`,
           txHash: res.hash,
           meta: `${vault.timelockSecs}s timelock`,
+          telemetry: res.telemetry,
         });
       } else {
         pushAudit({
@@ -467,6 +496,7 @@ export function VaultConsole() {
           capTag: "PROTOCOL 30",
           detail: `Settled ${amountXlm} XLM immediately from '${envItem.label}' to ${shortenAddress(destination)}`,
           txHash: res.hash,
+          telemetry: res.telemetry,
         });
       }
       await refreshChainState(vault.id, vault.owner);
@@ -499,6 +529,7 @@ export function VaultConsole() {
         detail: `ML-DSA-44 updated '${envItem.label}' instant cap → ${newCapXlm} XLM`,
         txHash: res.hash,
         meta: `${res.signatureBytes.toLocaleString("en-US")} B ML-DSA-44 sig`,
+        telemetry: res.telemetry,
       });
       await refreshChainState(vault.id, vault.owner);
     } catch (err) {
@@ -528,6 +559,7 @@ export function VaultConsole() {
         detail: `Proactive ML-DSA-44 panic freeze locked Vault #${vault.id} on-chain`,
         txHash: res.hash,
         meta: `${res.signatureBytes.toLocaleString("en-US")} B ML-DSA-44 sig`,
+        telemetry: res.telemetry,
       });
       await refreshChainState(vault.id, vault.owner);
     } catch (err) {
@@ -579,6 +611,7 @@ export function VaultConsole() {
         detail: `ML-DSA-44 verified on-chain: Withdrawal #${w.id} cancelled, ${formatXlm(w.amountStroops)} XLM refunded, vault FROZEN`,
         txHash: res.hash,
         meta: `${res.signatureBytes.toLocaleString("en-US")} B ML-DSA-44 sig`,
+        telemetry: res.telemetry,
       });
       await refreshChainState(vault.id, vault.owner);
     } catch (err) {
@@ -607,6 +640,7 @@ export function VaultConsole() {
         detail: `ML-DSA-44 verified on-chain: fast-approved Withdrawal #${w.id} (${formatXlm(w.amountStroops)} XLM)`,
         txHash: res.hash,
         meta: `${res.signatureBytes.toLocaleString("en-US")} B ML-DSA-44 sig`,
+        telemetry: res.telemetry,
       });
       await refreshChainState(vault.id, vault.owner);
     } catch (err) {
@@ -628,6 +662,7 @@ export function VaultConsole() {
         capTag: "TIMELOCK",
         detail: `Timelock expired — released ${formatXlm(w.amountStroops)} XLM for Withdrawal #${w.id}`,
         txHash: res.hash,
+        telemetry: res.telemetry,
       });
       await refreshChainState(vault.id, vault.owner);
     } catch (err) {
@@ -662,6 +697,7 @@ export function VaultConsole() {
         detail: `ML-DSA-44 verified on-chain: rotated owner → ${shortenAddress(newOwner)} & unfroze vault`,
         txHash: res.hash,
         meta: `${res.signatureBytes.toLocaleString("en-US")} B ML-DSA-44 sig`,
+        telemetry: res.telemetry,
       });
       await refreshChainState(vault.id, newOwner);
     } catch (err) {
@@ -709,6 +745,7 @@ export function VaultConsole() {
         capTag: a.capTag,
         detail: a.detail,
         txHash: a.txHash,
+        telemetry: a.telemetry ?? null,
         explorerUrl: stellarExpertTxUrl(a.txHash),
       })),
     };
@@ -723,6 +760,29 @@ export function VaultConsole() {
     URL.revokeObjectURL(url);
   }
 
+  function handleExportGuardianKey() {
+    if (!vault || !pqSecretHex) return;
+    const bundle = {
+      format: "quantum-vault-guardian-v1",
+      algorithm: "ML-DSA-44 (NIST FIPS 204 / Stellar CAP-87)",
+      domainContext: PQ_CONTEXT_LABEL,
+      vaultId: vault.id,
+      contractId: CONTRACT_ID,
+      exportedAt: new Date().toISOString(),
+      pqPublicKeyHex: vault.pqPublicKeyHex,
+      pqSecretKeyHex: pqSecretHex,
+    };
+    const blob = new Blob([JSON.stringify(bundle, null, 2)], {
+      type: "application/json",
+    });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `quantum-vault-${vault.id}-guardian.json`;
+    link.click();
+    URL.revokeObjectURL(url);
+  }
+
   const totalBalanceStroops = useMemo(
     () => envelopes.reduce((acc, e) => acc + e.balanceStroops, BigInt(0)),
     [envelopes]
@@ -731,6 +791,127 @@ export function VaultConsole() {
   const pendingWithdrawals = useMemo(
     () => withdrawals.filter((w) => w.status === "Pending"),
     [withdrawals]
+  );
+
+  const airGapRecoveryTarget =
+    sandboxKeys?.recoveryPublic || freighterAddress || vault?.owner || "";
+
+  const airGapFirstPending = pendingWithdrawals[0] ?? null;
+
+  const airGapPayloadHex = useMemo(() => {
+    if (!vault) return "";
+    if (airGapAction === "freeze" && airGapFirstPending) {
+      return bytesToHex(
+        buildActionMessage("FREEZE:", vault.id, airGapFirstPending.id, vault.pqNonce)
+      );
+    }
+    if (airGapAction === "rotate" && airGapRecoveryTarget.length === 56) {
+      return bytesToHex(
+        buildRotateMessage(vault.id, vault.pqNonce, airGapRecoveryTarget)
+      );
+    }
+    return bytesToHex(buildPanicMessage(vault.id, vault.pqNonce));
+  }, [vault, airGapAction, airGapFirstPending, airGapRecoveryTarget]);
+
+  const airGapSigValidLocal = useMemo(() => {
+    if (!vault || !airGapSigHex.trim() || !airGapPayloadHex) return null;
+    const clean = airGapSigHex.trim().replace(/^0x/, "");
+    if (clean.length !== 4840) return false;
+    return verifyMlDsa44Local(clean, airGapPayloadHex, vault.pqPublicKeyHex);
+  }, [vault, airGapSigHex, airGapPayloadHex]);
+
+  function handleSimulateAirGapSign() {
+    if (!pqSecretHex || !airGapPayloadHex) return;
+    const msg = new Uint8Array(
+      airGapPayloadHex.match(/.{1,2}/g)?.map((h) => parseInt(h, 16)) ?? []
+    );
+    const { signature, signMs } = signMlDsa44Timed(msg, pqSecretHex);
+    setAirGapSigHex(bytesToHex(signature));
+    setAirGapSignMs(signMs);
+  }
+
+  async function handleBroadcastAirGapSig() {
+    if (!vault || !airGapSigHex.trim()) return;
+    setErrorMsg(null);
+    setBusyLabel(
+      "Permissionlessly broadcasting pre-signed 2,420 B ML-DSA-44 signature to Stellar Protocol 30..."
+    );
+    try {
+      const submitter = getGuardianSubmitterSigner();
+      if (airGapAction === "freeze" && airGapFirstPending) {
+        const res = await relayPreSignedPqFreezeWithdrawalOnChain(
+          submitter,
+          vault.id,
+          airGapFirstPending.id,
+          airGapSigHex
+        );
+        pushAudit({
+          action: "air_gapped_freeze_cancel",
+          capTag: "CAP-87",
+          detail: `Permissionless relay verified 2,420 B offline ML-DSA-44 sig: cancelled Withdrawal #${airGapFirstPending.id} & froze vault`,
+          txHash: res.hash,
+          meta: "Air-gapped relay · 2,420 B sig",
+          telemetry: {
+            ...res.telemetry,
+            mlDsaSignMs: airGapSignMs ?? undefined,
+          },
+        });
+        await refreshChainState(vault.id, vault.owner);
+      } else if (airGapAction === "rotate" && airGapRecoveryTarget.length === 56) {
+        const res = await relayPreSignedPqRotateOnChain(
+          submitter,
+          vault.id,
+          airGapRecoveryTarget,
+          airGapSigHex
+        );
+        pushAudit({
+          action: "air_gapped_rotate_owner",
+          capTag: "CAP-87",
+          detail: `Permissionless relay verified offline ML-DSA-44 sig: rotated owner → ${shortenAddress(airGapRecoveryTarget)}`,
+          txHash: res.hash,
+          meta: "Air-gapped relay · 2,420 B sig",
+          telemetry: {
+            ...res.telemetry,
+            mlDsaSignMs: airGapSignMs ?? undefined,
+          },
+        });
+        await refreshChainState(vault.id, airGapRecoveryTarget);
+      } else {
+        const res = await relayPreSignedPqPanicFreezeOnChain(
+          submitter,
+          vault.id,
+          airGapSigHex
+        );
+        pushAudit({
+          action: "air_gapped_panic_freeze",
+          capTag: "CAP-87",
+          detail: `Permissionless relay verified offline ML-DSA-44 sig: Vault #${vault.id} locked`,
+          txHash: res.hash,
+          meta: "Air-gapped relay · 2,420 B sig",
+          telemetry: {
+            ...res.telemetry,
+            mlDsaSignMs: airGapSignMs ?? undefined,
+          },
+        });
+        await refreshChainState(vault.id, vault.owner);
+      }
+      setAirGapSigHex("");
+      setAirGapSignMs(null);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyLabel(null);
+    }
+  }
+
+  const latestCap84Telemetry = useMemo(
+    () => audits.find((a) => a.capTag === "CAP-84" && a.telemetry?.instructions)?.telemetry ?? null,
+    [audits]
+  );
+
+  const latestCap87Telemetry = useMemo(
+    () => audits.find((a) => a.capTag === "CAP-87" && a.telemetry?.instructions)?.telemetry ?? null,
+    [audits]
   );
 
   const stepDoneDeposit = envelopes.some(
@@ -757,12 +938,25 @@ export function VaultConsole() {
                 QuantumVault
               </span>
               <span className="hidden rounded border border-white/[0.08] bg-[#111114] px-2 py-0.5 font-mono text-[11px] text-zinc-400 sm:inline-block">
-                Protocol 30 · Bell · v0.2
+                Protocol 30 · Bell · v0.3
               </span>
             </div>
           </div>
 
-          <div className="flex items-center gap-2.5 sm:gap-3">
+          <div className="flex items-center gap-2 sm:gap-2.5">
+            <button
+              type="button"
+              onClick={() => setShowSdkPanel((v) => !v)}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 font-mono text-xs transition-colors ${
+                showSdkPanel
+                  ? "border-emerald-500/40 bg-emerald-950/25 text-emerald-300"
+                  : "border-white/[0.08] bg-[#111114] text-zinc-400 hover:border-white/[0.18] hover:text-zinc-100"
+              }`}
+            >
+              <Code2 className="h-3.5 w-3.5" strokeWidth={1.5} />
+              <span>SDK / CLI</span>
+            </button>
+
             <a
               href={stellarLabContractUrl()}
               target="_blank"
@@ -790,6 +984,58 @@ export function VaultConsole() {
       </header>
 
       <main className="mx-auto max-w-7xl px-5 py-10 sm:px-8 sm:py-14">
+        {/* Collapsible Drop-In SDK & Air-Gapped CLI Drawer */}
+        {showSdkPanel && (
+          <section className="mb-8 overflow-hidden rounded-xl border border-white/[0.1] bg-[#111114]">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.08] bg-[#141418] px-5 py-3">
+              <div className="flex items-center gap-2 font-mono text-xs text-zinc-200">
+                <Code2 className="h-3.5 w-3.5 text-emerald-400" strokeWidth={1.5} />
+                <span>@quantum-vault/sdk · Drop-In Treasury &amp; Air-Gapped CLI</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowSdkPanel(false)}
+                className="font-mono text-xs text-zinc-400 hover:text-white"
+              >
+                Close
+              </button>
+            </div>
+            <div className="grid grid-cols-1 gap-5 p-5 lg:grid-cols-2">
+              <div>
+                <p className="font-mono text-[11px] uppercase tracking-wider text-zinc-500">
+                  1. Encode CAP-84 W... &amp; Sign CAP-87 Recovery
+                </p>
+                <pre className="mt-2 overflow-x-auto rounded-lg border border-white/[0.06] bg-[#09090B] p-3.5 font-mono text-[11px] leading-relaxed text-zinc-300">
+{`import { encodeMuxedContractAddress, buildFreezeMessage, signMlDsa44 } from "@quantum-vault/sdk";
+
+// Deterministic CAP-84 deposit address for Envelope #1
+const wAddr = encodeMuxedContractAddress(1n, "${CONTRACT_ID}");
+
+// Offline NIST FIPS 204 ML-DSA-44 emergency freeze signature (2,420 B)
+const msg = buildFreezeMessage(vaultId, withdrawalId, pqNonce);
+const sig = signMlDsa44(msg, offlineGuardianSecretKey);`}
+                </pre>
+              </div>
+              <div>
+                <p className="font-mono text-[11px] uppercase tracking-wider text-zinc-500">
+                  2. Air-Gapped CLI (Zero Network Calls Required for Sign)
+                </p>
+                <pre className="mt-2 overflow-x-auto rounded-lg border border-white/[0.06] bg-[#09090B] p-3.5 font-mono text-[11px] leading-relaxed text-zinc-300">
+{`# Generate offline ML-DSA-44 guardian keypair
+node sdk/cli.mjs keygen --out guardian.json
+
+# Sign canonical hex payload on air-gapped machine
+node sdk/cli.mjs sign <payload_hex> --keyfile guardian.json
+
+# Inspect live Testnet vault & benchmark Protocol 30 CPU/fees
+node sdk/cli.mjs inspect ${vault?.id ?? 1}
+node sdk/cli.mjs benchmark ${vault?.id ?? 1}`}
+                </pre>
+              </div>
+            </div>
+          </section>
+        )}
+
         {/* Global Busy Banner */}
         {busyLabel && (
           <div className="mb-6 flex items-center gap-3 rounded-xl border border-white/[0.14] bg-[#141418] px-4 py-3.5 text-sm text-zinc-200">
@@ -1676,14 +1922,75 @@ export function VaultConsole() {
                   </dl>
 
                   <div className="mt-4 rounded-lg border border-white/[0.06] bg-[#0D0D10] p-3">
-                    <p className="font-mono text-[10px] uppercase tracking-wider text-zinc-500">
-                      On-Chain Public Key Fingerprint
-                    </p>
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="font-mono text-[10px] uppercase tracking-wider text-zinc-500">
+                        On-Chain Public Key Fingerprint
+                      </p>
+                      {!isReadOnly && pqSecretHex && (
+                        <button
+                          type="button"
+                          onClick={handleExportGuardianKey}
+                          className="inline-flex items-center gap-1 font-mono text-[10px] text-zinc-400 hover:text-zinc-100"
+                        >
+                          <Download className="h-3 w-3" strokeWidth={1.5} />
+                          <span>Export Key</span>
+                        </button>
+                      )}
+                    </div>
                     <p className="mt-1 break-all font-mono text-[11px] leading-relaxed text-zinc-400">
                       0x{vault.pqPublicKeyHex.slice(0, 44)}...
                       {vault.pqPublicKeyHex.slice(-24)}
                     </p>
                   </div>
+
+                  {/* Live Protocol 30 Host-Function CPU & Fee Telemetry */}
+                  {(latestCap84Telemetry || latestCap87Telemetry) && (
+                    <div className="mt-3 rounded-lg border border-white/[0.06] bg-[#0D0D10] p-3">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="inline-flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-wider text-zinc-500">
+                          <Cpu className="h-3 w-3 text-emerald-400" strokeWidth={1.5} />
+                          <span>Live Protocol 30 Host Telemetry</span>
+                        </span>
+                        <span className="font-mono text-[10px] text-zinc-500">
+                          RPC Simulation
+                        </span>
+                      </div>
+                      <div className="mt-2 grid grid-cols-2 gap-2 font-mono text-[11px]">
+                        <div className="rounded border border-white/[0.06] bg-[#111114] px-2.5 py-2">
+                          <p className="text-[10px] text-zinc-500">CAP-84 Muxed</p>
+                          <p className="mt-0.5 tabular-nums text-zinc-200">
+                            {latestCap84Telemetry
+                              ? formatCpuInsns(latestCap84Telemetry.instructions)
+                              : "Pending"}
+                          </p>
+                          <p className="text-[10px] tabular-nums text-zinc-500">
+                            {latestCap84Telemetry
+                              ? formatFeeXlm(latestCap84Telemetry.minResourceFeeStroops)
+                              : "—"}
+                          </p>
+                        </div>
+                        <div className="rounded border border-emerald-500/20 bg-emerald-950/15 px-2.5 py-2">
+                          <p className="text-[10px] text-emerald-400/90">
+                            CAP-87 ML-DSA-44
+                          </p>
+                          <p className="mt-0.5 tabular-nums text-emerald-200">
+                            {latestCap87Telemetry
+                              ? formatCpuInsns(latestCap87Telemetry.instructions)
+                              : "Run PQ action"}
+                          </p>
+                          <p className="text-[10px] tabular-nums text-emerald-400/75">
+                            {latestCap87Telemetry
+                              ? `${formatFeeXlm(latestCap87Telemetry.minResourceFeeStroops)}${
+                                  latestCap87Telemetry.mlDsaSignMs
+                                    ? ` · ${latestCap87Telemetry.mlDsaSignMs}ms`
+                                    : ""
+                                }`
+                              : "Native host fn"}
+                          </p>
+                        </div>
+                      </div>
+                    </div>
+                  )}
 
                   {/* Interactive Cryptographic Proof Lab */}
                   {!isReadOnly && pqSecretHex && (
@@ -1721,6 +2028,178 @@ export function VaultConsole() {
                           </div>
                         )}
                       </div>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowAirGap((v) => !v);
+                          setAirGapSigHex("");
+                          setAirGapSignMs(null);
+                        }}
+                        className={`inline-flex w-full items-center justify-center gap-1.5 rounded-md border px-3 py-2 font-mono text-xs transition-colors ${
+                          showAirGap
+                            ? "border-emerald-500/40 bg-emerald-950/25 text-emerald-200"
+                            : "border-white/[0.1] bg-[#141418] text-zinc-300 hover:border-white/[0.22] hover:text-white"
+                        }`}
+                      >
+                        <Radio className="h-3.5 w-3.5 shrink-0 text-emerald-400" strokeWidth={1.5} />
+                        <span>
+                          {showAirGap
+                            ? "Hide Air-Gapped Cold Signer"
+                            : "Air-Gapped Cold Signer / Relayer"}
+                        </span>
+                      </button>
+
+                      {/* Air-Gapped Cold Signer & Permissionless Relayer */}
+                      {showAirGap && (
+                        <div className="space-y-3 rounded-lg border border-white/[0.1] bg-[#0B0B0E] p-3.5 font-mono text-[11px]">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="text-[10px] uppercase tracking-wider text-emerald-400">
+                              Air-Gapped ML-DSA-44 Relay
+                            </span>
+                            <span className="text-[10px] text-zinc-500">
+                              Nonce #{vault.pqNonce}
+                            </span>
+                          </div>
+                          <p className="font-sans text-[11px] leading-relaxed text-zinc-400">
+                            Sign canonical payloads completely offline with{" "}
+                            <code className="font-mono text-zinc-300">sdk/cli.mjs sign</code>.
+                            Any relayer can broadcast the 2,420 B signature on-chain — the guardian key never touches the hot machine.
+                          </p>
+
+                          <div className="flex flex-wrap gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setAirGapAction("panic");
+                                setAirGapSigHex("");
+                                setAirGapSignMs(null);
+                              }}
+                              className={`rounded border px-2 py-1 text-[10px] ${
+                                airGapAction === "panic"
+                                  ? "border-emerald-500/40 bg-emerald-950/30 text-emerald-200"
+                                  : "border-white/[0.08] bg-[#141418] text-zinc-400"
+                              }`}
+                            >
+                              PANIC Freeze
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setAirGapAction("rotate");
+                                setAirGapSigHex("");
+                                setAirGapSignMs(null);
+                              }}
+                              className={`rounded border px-2 py-1 text-[10px] ${
+                                airGapAction === "rotate"
+                                  ? "border-emerald-500/40 bg-emerald-950/30 text-emerald-200"
+                                  : "border-white/[0.08] bg-[#141418] text-zinc-400"
+                              }`}
+                            >
+                              ROTATE Owner
+                            </button>
+                            {airGapFirstPending && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setAirGapAction("freeze");
+                                  setAirGapSigHex("");
+                                  setAirGapSignMs(null);
+                                }}
+                                className={`rounded border px-2 py-1 text-[10px] ${
+                                  airGapAction === "freeze"
+                                    ? "border-emerald-500/40 bg-emerald-950/30 text-emerald-200"
+                                    : "border-white/[0.08] bg-[#141418] text-zinc-400"
+                                }`}
+                              >
+                                FREEZE #{airGapFirstPending.id}
+                              </button>
+                            )}
+                          </div>
+
+                          <div className="rounded border border-white/[0.06] bg-[#111114] p-2.5">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-[10px] text-zinc-500">
+                                Canonical Payload ({airGapPayloadHex.length / 2} B)
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  handleCopy(
+                                    "airgap-cli",
+                                    `node sdk/cli.mjs sign ${airGapPayloadHex} --keyfile quantum-vault-${vault.id}-guardian.json`
+                                  )
+                                }
+                                className="inline-flex items-center gap-1 text-[10px] text-zinc-300 hover:text-white"
+                              >
+                                {copiedId === "airgap-cli" ? (
+                                  <>
+                                    <Check className="h-3 w-3 text-emerald-400" />
+                                    <span>Copied CLI</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Copy className="h-3 w-3" />
+                                    <span>Copy CLI Cmd</span>
+                                  </>
+                                )}
+                              </button>
+                            </div>
+                            <p className="mt-1 break-all text-[10px] text-zinc-300">
+                              0x{airGapPayloadHex}
+                            </p>
+                          </div>
+
+                          <div>
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-[10px] text-zinc-500">
+                                2,420 B ML-DSA-44 Signature Hex
+                              </span>
+                              <button
+                                type="button"
+                                onClick={handleSimulateAirGapSign}
+                                className="text-[10px] text-emerald-400 hover:text-emerald-300"
+                              >
+                                Sign Offline (Local FIPS 204)
+                              </button>
+                            </div>
+                            <textarea
+                              rows={2}
+                              value={airGapSigHex}
+                              onChange={(e) => {
+                                setAirGapSigHex(e.target.value);
+                                setAirGapSignMs(null);
+                              }}
+                              placeholder="Paste 4,840-char hex signature from air-gapped CLI or click Sign Offline..."
+                              className="mt-1 w-full rounded border border-white/[0.1] bg-[#09090B] p-2 font-mono text-[10px] text-zinc-200 focus:border-zinc-400 focus:outline-none"
+                            />
+                            {airGapSigValidLocal !== null && (
+                              <p
+                                className={`mt-1 text-[10px] ${
+                                  airGapSigValidLocal
+                                    ? "text-emerald-400"
+                                    : "text-red-400"
+                                }`}
+                              >
+                                {airGapSigValidLocal
+                                  ? `LOCAL FIPS 204 VERIFY PASS · 2,420 B${airGapSignMs ? ` (${airGapSignMs}ms)` : ""}`
+                                  : "Invalid signature length or failed local ML-DSA-44 verification"}
+                              </p>
+                            )}
+                          </div>
+
+                          <button
+                            type="button"
+                            disabled={
+                              Boolean(busyLabel) || !airGapSigValidLocal
+                            }
+                            onClick={handleBroadcastAirGapSig}
+                            className="w-full rounded-md bg-zinc-100 px-3 py-2 text-xs font-medium text-zinc-950 transition-colors hover:bg-white disabled:opacity-40"
+                          >
+                            Broadcast Pre-Signed Sig On-Chain
+                          </button>
+                        </div>
+                      )}
 
                       {forgedProof && (
                         <div className="rounded-lg border border-emerald-500/30 bg-emerald-950/20 p-3 font-mono text-[11px]">
@@ -1802,6 +2281,15 @@ export function VaultConsole() {
                           <p className="mt-1.5 text-xs leading-relaxed text-zinc-400">
                             {a.detail}
                           </p>
+                          {a.telemetry && a.telemetry.instructions > 0 && (
+                            <p className="mt-1.5 font-mono text-[10px] tabular-nums text-zinc-500">
+                              {formatCpuInsns(a.telemetry.instructions)} ·{" "}
+                              {formatFeeXlm(a.telemetry.minResourceFeeStroops)}
+                              {a.telemetry.mlDsaSignMs
+                                ? ` · ${a.telemetry.mlDsaSignMs}ms FIPS-204 sign`
+                                : ""}
+                            </p>
+                          )}
                           <div className="mt-2.5 flex items-center justify-between gap-2 font-mono text-[11px]">
                             <span className="text-zinc-500">
                               {a.meta || shortenAddress(a.txHash, 8, 6)}

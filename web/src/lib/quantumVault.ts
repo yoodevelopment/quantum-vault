@@ -72,6 +72,14 @@ export interface WithdrawalState {
   status: WithdrawalStatusLabel;
 }
 
+export interface TxTelemetry {
+  instructions: number;
+  diskReadBytes: number;
+  writeBytes: number;
+  minResourceFeeStroops: number;
+  mlDsaSignMs?: number;
+}
+
 export interface AuditEntry {
   id: string;
   action: string;
@@ -80,6 +88,7 @@ export interface AuditEntry {
   txHash: string;
   timestamp: number;
   meta?: string;
+  telemetry?: TxTelemetry;
 }
 
 export interface SandboxKeys {
@@ -254,6 +263,44 @@ export function signMlDsa44(
   return ml_dsa44.sign(message, sk, { context: PQ_CONTEXT_BYTES });
 }
 
+export function signMlDsa44Timed(
+  message: Uint8Array,
+  secretKeyHex: string
+): { signature: Uint8Array; signMs: number } {
+  const t0 = typeof performance !== "undefined" ? performance.now() : Date.now();
+  const signature = signMlDsa44(message, secretKeyHex);
+  const t1 = typeof performance !== "undefined" ? performance.now() : Date.now();
+  return { signature, signMs: Number((t1 - t0).toFixed(2)) };
+}
+
+export function verifyMlDsa44Local(
+  signatureHex: string,
+  payloadHex: string,
+  publicKeyHex: string
+): boolean {
+  try {
+    const sig = hexToBytes(signatureHex.trim());
+    const msg = hexToBytes(payloadHex.trim());
+    const pk = hexToBytes(publicKeyHex.trim());
+    if (sig.length !== 2420 || pk.length !== 1312) return false;
+    return ml_dsa44.verify(sig, msg, pk, { context: PQ_CONTEXT_BYTES });
+  } catch {
+    return false;
+  }
+}
+
+export function formatCpuInsns(insns: number): string {
+  if (!insns || insns <= 0) return "—";
+  if (insns >= 1_000_000) return `${(insns / 1_000_000).toFixed(2)}M CPU`;
+  if (insns >= 1_000) return `${(insns / 1_000).toFixed(0)}K CPU`;
+  return `${insns} CPU`;
+}
+
+export function formatFeeXlm(stroops: number): string {
+  if (!stroops || stroops <= 0) return "—";
+  return `${(stroops / STROOPS_PER_XLM).toFixed(4)} XLM`;
+}
+
 export async function fundTestnetAccount(publicKey: string): Promise<void> {
   const res = await fetch(
     `https://friendbot.stellar.org?addr=${encodeURIComponent(publicKey)}`
@@ -294,11 +341,35 @@ type TxSigner =
   | { type: "keypair"; keypair: Keypair }
   | { type: "freighter"; publicKey: string };
 
+function extractTelemetry(
+  sim: rpc.Api.SimulateTransactionSuccessResponse
+): TxTelemetry {
+  const rawBuilt = sim.transactionData?.build?.() as
+    | {
+        resources?: {
+          instructions?: number;
+          disk_read_bytes?: number;
+          diskReadBytes?: number;
+          write_bytes?: number;
+          writeBytes?: number;
+        };
+        resource_fee?: string | number;
+      }
+    | undefined;
+  const res = rawBuilt?.resources;
+  return {
+    instructions: Number(res?.instructions ?? 0),
+    diskReadBytes: Number(res?.disk_read_bytes ?? res?.diskReadBytes ?? 0),
+    writeBytes: Number(res?.write_bytes ?? res?.writeBytes ?? 0),
+    minResourceFeeStroops: Number(sim.minResourceFee ?? rawBuilt?.resource_fee ?? 0),
+  };
+}
+
 async function invokeContract(
   signer: TxSigner,
   method: string,
   args: xdr.ScVal[]
-): Promise<{ hash: string; result: unknown }> {
+): Promise<{ hash: string; result: unknown; telemetry: TxTelemetry }> {
   const publicKey =
     signer.type === "keypair" ? signer.keypair.publicKey() : signer.publicKey;
   const account = await server.getAccount(publicKey);
@@ -311,7 +382,12 @@ async function invokeContract(
     .setTimeout(60)
     .build();
 
-  const prepared = await server.prepareTransaction(tx);
+  const sim = await server.simulateTransaction(tx);
+  if (rpc.Api.isSimulationError(sim)) {
+    throw new Error(`Stellar RPC simulation failed for ${method}: ${sim.error}`);
+  }
+  const telemetry = extractTelemetry(sim);
+  const prepared = rpc.assembleTransaction(tx, sim).build();
 
   let signedTx = prepared;
   if (signer.type === "keypair") {
@@ -344,7 +420,7 @@ async function invokeContract(
       const result = status.returnValue
         ? scValToNative(status.returnValue)
         : null;
-      return { hash: sent.hash, result };
+      return { hash: sent.hash, result, telemetry };
     }
     if (status.status === "FAILED") {
       throw new Error(`On-chain transaction ${method} failed (${sent.hash})`);
@@ -470,7 +546,7 @@ export async function createVaultOnChain(
   ownerAddress: string,
   pqPublicKeyHex: string,
   timelockSecs: number
-): Promise<{ vaultId: number; hash: string }> {
+): Promise<{ vaultId: number; hash: string; telemetry: TxTelemetry }> {
   const pkBytes = hexToBytes(pqPublicKeyHex);
   const res = await invokeContract(signer, "create_vault", [
     new Address(ownerAddress).toScVal(),
@@ -478,7 +554,7 @@ export async function createVaultOnChain(
     nativeToScVal(Buffer.from(pkBytes), { type: "bytes" }),
     nativeToScVal(BigInt(timelockSecs), { type: "u64" }),
   ]);
-  return { vaultId: Number(res.result), hash: res.hash };
+  return { vaultId: Number(res.result), hash: res.hash, telemetry: res.telemetry };
 }
 
 export async function createEnvelopeOnChain(
@@ -486,7 +562,12 @@ export async function createEnvelopeOnChain(
   vaultId: number,
   label: string,
   spendLimitXlm: number
-): Promise<{ envelopeId: number; muxedWAddress: string; hash: string }> {
+): Promise<{
+  envelopeId: number;
+  muxedWAddress: string;
+  hash: string;
+  telemetry: TxTelemetry;
+}> {
   const res = await invokeContract(signer, "create_envelope", [
     nativeToScVal(BigInt(vaultId), { type: "u64" }),
     nativeToScVal(label, { type: "string" }),
@@ -497,6 +578,7 @@ export async function createEnvelopeOnChain(
     envelopeId,
     muxedWAddress: encodeMuxedContractAddress(envelopeId),
     hash: res.hash,
+    telemetry: res.telemetry,
   };
 }
 
@@ -505,13 +587,13 @@ export async function depositMuxedOnChain(
   fromAddress: string,
   muxedWAddress: string,
   amountXlm: number
-): Promise<{ hash: string }> {
+): Promise<{ hash: string; telemetry: TxTelemetry }> {
   const res = await invokeContract(signer, "deposit_muxed", [
     new Address(fromAddress).toScVal(),
     Address.fromString(muxedWAddress).toScVal(),
     nativeToScVal(xlmToStroops(amountXlm), { type: "i128" }),
   ]);
-  return { hash: res.hash };
+  return { hash: res.hash, telemetry: res.telemetry };
 }
 
 export async function spendOnChain(
@@ -519,7 +601,12 @@ export async function spendOnChain(
   envelopeId: number,
   toAddress: string,
   amountXlm: number
-): Promise<{ outcome: "Instant" | "Queued"; value: number; hash: string }> {
+): Promise<{
+  outcome: "Instant" | "Queued";
+  value: number;
+  hash: string;
+  telemetry: TxTelemetry;
+}> {
   const res = await invokeContract(signer, "spend", [
     nativeToScVal(BigInt(envelopeId), { type: "u64" }),
     new Address(toAddress).toScVal(),
@@ -527,19 +614,24 @@ export async function spendOnChain(
   ]);
   if (Array.isArray(res.result)) {
     const tag = String(res.result[0]) === "Queued" ? "Queued" : "Instant";
-    return { outcome: tag, value: Number(res.result[1]), hash: res.hash };
+    return {
+      outcome: tag,
+      value: Number(res.result[1]),
+      hash: res.hash,
+      telemetry: res.telemetry,
+    };
   }
-  return { outcome: "Instant", value: 0, hash: res.hash };
+  return { outcome: "Instant", value: 0, hash: res.hash, telemetry: res.telemetry };
 }
 
 export async function executeWithdrawalOnChain(
   signer: TxSigner,
   withdrawalId: number
-): Promise<{ hash: string }> {
+): Promise<{ hash: string; telemetry: TxTelemetry }> {
   const res = await invokeContract(signer, "execute_withdrawal", [
     nativeToScVal(BigInt(withdrawalId), { type: "u64" }),
   ]);
-  return { hash: res.hash };
+  return { hash: res.hash, telemetry: res.telemetry };
 }
 
 export async function pqFreezeAndCancelOnChain(
@@ -548,15 +640,19 @@ export async function pqFreezeAndCancelOnChain(
   withdrawalId: number,
   pqNonce: number,
   pqSecretKeyHex: string
-): Promise<{ hash: string; signatureBytes: number }> {
+): Promise<{ hash: string; signatureBytes: number; telemetry: TxTelemetry }> {
   const msg = buildActionMessage("FREEZE:", vaultId, withdrawalId, pqNonce);
-  const sig = signMlDsa44(msg, pqSecretKeyHex);
+  const { signature: sig, signMs } = signMlDsa44Timed(msg, pqSecretKeyHex);
   const res = await invokeContract(signer, "pq_freeze_and_cancel", [
     nativeToScVal(BigInt(vaultId), { type: "u64" }),
     nativeToScVal(BigInt(withdrawalId), { type: "u64" }),
     nativeToScVal(Buffer.from(sig), { type: "bytes" }),
   ]);
-  return { hash: res.hash, signatureBytes: sig.length };
+  return {
+    hash: res.hash,
+    signatureBytes: sig.length,
+    telemetry: { ...res.telemetry, mlDsaSignMs: signMs },
+  };
 }
 
 export async function pqApproveWithdrawalOnChain(
@@ -565,15 +661,19 @@ export async function pqApproveWithdrawalOnChain(
   withdrawalId: number,
   pqNonce: number,
   pqSecretKeyHex: string
-): Promise<{ hash: string; signatureBytes: number }> {
+): Promise<{ hash: string; signatureBytes: number; telemetry: TxTelemetry }> {
   const msg = buildActionMessage("APPROVE:", vaultId, withdrawalId, pqNonce);
-  const sig = signMlDsa44(msg, pqSecretKeyHex);
+  const { signature: sig, signMs } = signMlDsa44Timed(msg, pqSecretKeyHex);
   const res = await invokeContract(signer, "pq_approve_withdrawal", [
     nativeToScVal(BigInt(vaultId), { type: "u64" }),
     nativeToScVal(BigInt(withdrawalId), { type: "u64" }),
     nativeToScVal(Buffer.from(sig), { type: "bytes" }),
   ]);
-  return { hash: res.hash, signatureBytes: sig.length };
+  return {
+    hash: res.hash,
+    signatureBytes: sig.length,
+    telemetry: { ...res.telemetry, mlDsaSignMs: signMs },
+  };
 }
 
 export async function pqUnfreezeAndRotateOnChain(
@@ -582,15 +682,19 @@ export async function pqUnfreezeAndRotateOnChain(
   newOwnerAddress: string,
   pqNonce: number,
   pqSecretKeyHex: string
-): Promise<{ hash: string; signatureBytes: number }> {
+): Promise<{ hash: string; signatureBytes: number; telemetry: TxTelemetry }> {
   const msg = buildRotateMessage(vaultId, pqNonce, newOwnerAddress);
-  const sig = signMlDsa44(msg, pqSecretKeyHex);
+  const { signature: sig, signMs } = signMlDsa44Timed(msg, pqSecretKeyHex);
   const res = await invokeContract(signer, "pq_unfreeze_and_rotate", [
     nativeToScVal(BigInt(vaultId), { type: "u64" }),
     new Address(newOwnerAddress).toScVal(),
     nativeToScVal(Buffer.from(sig), { type: "bytes" }),
   ]);
-  return { hash: res.hash, signatureBytes: sig.length };
+  return {
+    hash: res.hash,
+    signatureBytes: sig.length,
+    telemetry: { ...res.telemetry, mlDsaSignMs: signMs },
+  };
 }
 
 export async function pqUpdateLimitOnChain(
@@ -600,17 +704,21 @@ export async function pqUpdateLimitOnChain(
   newLimitXlm: number,
   pqNonce: number,
   pqSecretKeyHex: string
-): Promise<{ hash: string; signatureBytes: number }> {
+): Promise<{ hash: string; signatureBytes: number; telemetry: TxTelemetry }> {
   const newLimitStroops = xlmToStroops(newLimitXlm);
   const msg = buildLimitMessage(vaultId, envelopeId, newLimitStroops, pqNonce);
-  const sig = signMlDsa44(msg, pqSecretKeyHex);
+  const { signature: sig, signMs } = signMlDsa44Timed(msg, pqSecretKeyHex);
   const res = await invokeContract(signer, "pq_update_limit", [
     nativeToScVal(BigInt(vaultId), { type: "u64" }),
     nativeToScVal(BigInt(envelopeId), { type: "u64" }),
     nativeToScVal(newLimitStroops, { type: "i128" }),
     nativeToScVal(Buffer.from(sig), { type: "bytes" }),
   ]);
-  return { hash: res.hash, signatureBytes: sig.length };
+  return {
+    hash: res.hash,
+    signatureBytes: sig.length,
+    telemetry: { ...res.telemetry, mlDsaSignMs: signMs },
+  };
 }
 
 export async function pqEmergencyFreezeVaultOnChain(
@@ -618,14 +726,74 @@ export async function pqEmergencyFreezeVaultOnChain(
   vaultId: number,
   pqNonce: number,
   pqSecretKeyHex: string
-): Promise<{ hash: string; signatureBytes: number }> {
+): Promise<{ hash: string; signatureBytes: number; telemetry: TxTelemetry }> {
   const msg = buildPanicMessage(vaultId, pqNonce);
-  const sig = signMlDsa44(msg, pqSecretKeyHex);
+  const { signature: sig, signMs } = signMlDsa44Timed(msg, pqSecretKeyHex);
   const res = await invokeContract(signer, "pq_emergency_freeze_vault", [
     nativeToScVal(BigInt(vaultId), { type: "u64" }),
     nativeToScVal(Buffer.from(sig), { type: "bytes" }),
   ]);
-  return { hash: res.hash, signatureBytes: sig.length };
+  return {
+    hash: res.hash,
+    signatureBytes: sig.length,
+    telemetry: { ...res.telemetry, mlDsaSignMs: signMs },
+  };
+}
+
+/**
+ * Permissionless air-gapped relayer helpers: broadcast a 2,420-byte ML-DSA-44 signature
+ * generated completely offline via `node sdk/cli.mjs sign` or cold storage without exposing the secret key.
+ */
+export async function relayPreSignedPqPanicFreezeOnChain(
+  signer: TxSigner,
+  vaultId: number,
+  signatureHex: string
+): Promise<{ hash: string; signatureBytes: number; telemetry: TxTelemetry }> {
+  const sig = hexToBytes(signatureHex.trim());
+  if (sig.length !== 2420) {
+    throw new Error(`Expected 2,420-byte ML-DSA-44 signature (4,840 hex chars), got ${sig.length} bytes.`);
+  }
+  const res = await invokeContract(signer, "pq_emergency_freeze_vault", [
+    nativeToScVal(BigInt(vaultId), { type: "u64" }),
+    nativeToScVal(Buffer.from(sig), { type: "bytes" }),
+  ]);
+  return { hash: res.hash, signatureBytes: sig.length, telemetry: res.telemetry };
+}
+
+export async function relayPreSignedPqRotateOnChain(
+  signer: TxSigner,
+  vaultId: number,
+  newOwnerAddress: string,
+  signatureHex: string
+): Promise<{ hash: string; signatureBytes: number; telemetry: TxTelemetry }> {
+  const sig = hexToBytes(signatureHex.trim());
+  if (sig.length !== 2420) {
+    throw new Error(`Expected 2,420-byte ML-DSA-44 signature (4,840 hex chars), got ${sig.length} bytes.`);
+  }
+  const res = await invokeContract(signer, "pq_unfreeze_and_rotate", [
+    nativeToScVal(BigInt(vaultId), { type: "u64" }),
+    new Address(newOwnerAddress).toScVal(),
+    nativeToScVal(Buffer.from(sig), { type: "bytes" }),
+  ]);
+  return { hash: res.hash, signatureBytes: sig.length, telemetry: res.telemetry };
+}
+
+export async function relayPreSignedPqFreezeWithdrawalOnChain(
+  signer: TxSigner,
+  vaultId: number,
+  withdrawalId: number,
+  signatureHex: string
+): Promise<{ hash: string; signatureBytes: number; telemetry: TxTelemetry }> {
+  const sig = hexToBytes(signatureHex.trim());
+  if (sig.length !== 2420) {
+    throw new Error(`Expected 2,420-byte ML-DSA-44 signature (4,840 hex chars), got ${sig.length} bytes.`);
+  }
+  const res = await invokeContract(signer, "pq_freeze_and_cancel", [
+    nativeToScVal(BigInt(vaultId), { type: "u64" }),
+    nativeToScVal(BigInt(withdrawalId), { type: "u64" }),
+    nativeToScVal(Buffer.from(sig), { type: "bytes" }),
+  ]);
+  return { hash: res.hash, signatureBytes: sig.length, telemetry: res.telemetry };
 }
 
 /**
@@ -705,6 +873,7 @@ export async function launchOneClickSandbox(
     txHash: v.hash,
     timestamp: Date.now(),
     meta: "1,312 B ML-DSA-44 pk",
+    telemetry: v.telemetry,
   });
 
   onProgress("Creating budget envelope 'Cloud Infra' (50 XLM instant cap)...");
@@ -716,6 +885,7 @@ export async function launchOneClickSandbox(
     detail: `Envelope #${env1.envelopeId} ('Cloud Infra', cap 50 XLM) → ${shortenAddress(env1.muxedWAddress, 8, 6)}`,
     txHash: env1.hash,
     timestamp: Date.now(),
+    telemetry: env1.telemetry,
   });
 
   onProgress("Routing 250 XLM deposit via CAP-84 W... Muxed Contract Address...");
@@ -733,6 +903,7 @@ export async function launchOneClickSandbox(
     txHash: dep.hash,
     timestamp: Date.now(),
     meta: shortenAddress(env1.muxedWAddress, 8, 6),
+    telemetry: dep.telemetry,
   });
 
   return {

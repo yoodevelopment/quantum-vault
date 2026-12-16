@@ -1,20 +1,32 @@
 <p align="center">
-  <img src="assets/banner.svg" alt="QuantumVault — Post-Quantum Treasury on Stellar Protocol 30" width="100%" />
+  <img src="assets/banner.png" alt="QuantumVault — Post-Quantum Treasury on Stellar Protocol 30" width="100%" />
+</p>
+
+<p align="center">
+  <a href="https://github.com/yoodevelopment/quantum-vault/actions/workflows/ci.yml">
+    <img src="https://github.com/yoodevelopment/quantum-vault/actions/workflows/ci.yml/badge.svg" alt="QuantumVault CI" />
+  </a>
+  <a href="https://quantum-vault-nine.vercel.app">
+    <img src="https://img.shields.io/badge/Live%20Demo-quantum--vault--nine.vercel.app-10B981?style=flat" alt="Live Demo" />
+  </a>
+  <a href="https://lab.stellar.org/r/testnet/contract/CAZNS5YB7LZ4KV43UVOE3L2432GO43Q3W576LG5RXWWH2IAFFJPTEBFH">
+    <img src="https://img.shields.io/badge/Stellar%20Protocol%2030-CAP--84%20%2B%20CAP--87-18181B?style=flat" alt="Stellar Protocol 30" />
+  </a>
 </p>
 
 # QuantumVault — Post-Quantum Treasury & Muxed Envelopes on Stellar Protocol 30 ("Bell")
 
-> **Live Production Demo:** **[https://quantum-vault-nine.vercel.app](https://quantum-vault-nine.vercel.app)** *(Click **Launch 1-Click Testnet Sandbox** — zero wallet extension required!)*  
+> **Live Production Console (v0.3):** **[https://quantum-vault-nine.vercel.app](https://quantum-vault-nine.vercel.app)** *(Click **Launch 1-Click Testnet Sandbox** — zero wallet extension required!)*  
 > **Built for Stellar Hacks: Full Orbit (December 2026).**  
-> A multi-envelope corporate treasury on Stellar Protocol 30 that survives both **compromised hot keys** and **future quantum attacks** by combining **CAP-84 `W...` Muxed Contract Addresses**, **PQ-locked per-envelope spend caps with timelock interception**, and **CAP-87 native on-chain NIST FIPS 204 `ML-DSA-44` post-quantum emergency recovery**.
+> A multi-envelope corporate treasury on Stellar Protocol 30 that survives both **compromised hot keys** and **future quantum attacks** by combining **CAP-84 `W...` Muxed Contract Addresses**, **PQ-locked per-envelope spend caps with timelock interception**, **CAP-87 native on-chain NIST FIPS 204 `ML-DSA-44` emergency recovery**, an **Air-Gapped Cold Signer / Permissionless Relayer**, and **live Protocol 30 CPU & fee telemetry**.
 
 ---
 
-## Live On-Chain Verification (Stellar Testnet · Protocol 30 · v0.2)
+## Live On-Chain Verification (Stellar Testnet · Protocol 30)
 
-- **Contract ID (v0.2, 16 exported functions):** `CAZNS5YB7LZ4KV43UVOE3L2432GO43Q3W576LG5RXWWH2IAFFJPTEBFH`  
+- **Contract ID (16 exported functions, 24.5 KB optimized WASM):** `CAZNS5YB7LZ4KV43UVOE3L2432GO43Q3W576LG5RXWWH2IAFFJPTEBFH`  
   [Inspect on Stellar Lab](https://lab.stellar.org/r/testnet/contract/CAZNS5YB7LZ4KV43UVOE3L2432GO43Q3W576LG5RXWWH2IAFFJPTEBFH)
-- **Native XLM SAC (Testnet):** `CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC`
+- **Native XLM SAC (Testnet):** `CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC` *(supports any Stellar Asset Contract, including USDC/EURC SACs)*
 - **Verified CAP-84 `W...` Muxed Contract Address (Envelope #1):**  
   `WAZNS5YB7LZ4KV43UVOE3L2432GO43Q3W576LG5RXWWH2IAFFJPTEAAAAAAAAAAAAG4QK`
 
@@ -36,51 +48,60 @@
 
 ## Why QuantumVault? (Problem, Security Model & Market Fit)
 
-Crypto teams, DAOs, and startups face two acute treasury security threats:
-1. **Hot-Key Compromise Today:** Operational wallets on laptops/CI servers leak regularly. Once an Ed25519 hot key is stolen, the entire treasury can be drained in one ledger.
-2. **Post-Quantum Risk Tomorrow:** Traditional elliptic-curve keys (`Ed25519`) are exposed to future quantum attacks ("harvest now, decrypt/forge later").
+Crypto teams, DAOs, and Stellar Anchors face two real treasury threats:
+1. **Hot-Key Compromise Today:** Operational wallets on developer laptops or payment servers leak constantly — once an Ed25519 hot key leaks, an entire treasury can be drained in one ledger.
+2. **Post-Quantum Risk Tomorrow:** Traditional elliptic-curve keys (`Ed25519`) are exposed to future quantum forging ("harvest now, break later").
 
-**QuantumVault** separates everyday operational speed from high-stakes recovery using native **Stellar Protocol 30 ("Bell")** primitives:
-- **CAP-84 `W...` Muxed Contract Addresses:** A single vault contract spawns unlimited isolated budget envelopes (e.g., *Cloud Infra*, *Contractors*, *Ops*), each with its own deterministic `W...` deposit address routed natively via `MuxedAddress::id()`.
-- **PQ-Locked Spend Caps + Timelock Interception:** Routine spends (`amount <= spend_limit`) settle immediately with the hot key. Any drain exceeding the cap is automatically reserved out of the envelope and trapped behind a countdown timelock. Crucially, **the hot key cannot raise its own spend limit** — only the ML-DSA-44 guardian can mutate spend policies (`pq_update_limit`).
-- **CAP-87 Native On-Chain ML-DSA-44 Guardian:** While an attack sits in the timelock (or proactively before an attack via `pq_emergency_freeze_vault`), the guardian signs a canonical payload with a NIST FIPS 204 **ML-DSA-44** key. Soroban verifies the 2,420-byte signature natively via `env.crypto().ml_dsa_44_verify(&pk, &msg, &sig, &context)`, cancels the theft, refunds the envelope, freezes the vault, and allows **hot-key rotation** (`pq_unfreeze_and_rotate`) or **guardian key rotation** (`pq_rotate_guardian`) with monotonic `pq_nonce` replay protection.
+### Who Uses QuantumVault & Why Stellar Protocol 30 Wins
+| Customer Segment | Operational Pain Today | How QuantumVault Solves It on Stellar Protocol 30 |
+| :--- | :--- | :--- |
+| **Stellar Anchors & Payment Ramps** | Separate hot wallets per corridor/department cause messy accounting & single-key drain risk. | **CAP-84 `W...` Muxed Envelopes** partition one SAC treasury into deterministic per-department deposit addresses with zero extra contract deployments. |
+| **DAOs & Protocol Treasuries** | Multisigs slow down routine payments, while single-sig ops wallets risk total loss. | Routine ops settle **instantly** below each envelope's cap; anomalous drains hit an on-chain **timelock** where only the **CAP-87 ML-DSA-44** guardian can cancel, adjust caps, or rotate ownership. |
+| **Global Dev Teams & Payroll Ops** | High EVM gas makes granular timelocks + post-quantum verification prohibitive. | Stellar's native **CAP-87 `ml_dsa_44_verify`** host function executes NIST FIPS 204 lattice verification in fractions of a cent — measurable live inside our Console telemetry. |
+
+Read the complete security specification in [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md).
 
 ---
 
 ## Architecture
 
 <p align="center">
-  <img src="assets/architecture.svg" alt="QuantumVault On-Chain Defense Architecture" width="100%" />
+  <img src="assets/architecture.png" alt="QuantumVault On-Chain Defense Architecture" width="100%" />
 </p>
 
 ```text
 quantum-vault/
+├── .github/workflows/ci.yml   # Automated CI: Rust (15 tests), SDK (5 tests), Web build/lint
 ├── contracts/quantum-vault/   # Soroban Rust smart contract (soroban-sdk 30.0.0, 24.5 KB WASM)
 │   ├── src/types.rs           # VaultConfig, Envelope, PendingWithdrawal, 12 typed #[contractevent]s
 │   ├── src/lib.rs             # 16 exported functions: CAP-84 deposit_muxed, timelock, CAP-87 ML-DSA-44
-│   └── src/test.rs            # 9 Rust unit tests (fips204 ML-DSA-44, forged-sig & replay panics)
-├── sdk/                       # Reusable @quantum-vault/sdk (CAP-84 W... encoder/decoder + ML-DSA-44 helpers)
-│   ├── index.mjs / index.d.ts
-│   └── test.mjs               # 3 Node unit tests (node --test)
+│   └── src/test.rs            # 15 Rust unit tests (FIPS 204, cross-vault replay, domain ctx, boundaries)
+├── docs/
+│   └── THREAT_MODEL.md        # Threat matrix, canonical CAP-87 byte layouts & air-gapped spec
+├── sdk/                       # Reusable @quantum-vault/sdk + Air-Gapped Offline CLI
+│   ├── index.mjs / index.d.ts # CAP-84 W... encoder/decoder + all 6 CAP-87 payload builders + hex signer
+│   ├── cli.mjs                # inspect, encode, decode, keygen --out, offline sign, live RPC benchmark
+│   └── test.mjs               # 5 Node unit tests (node --test)
 ├── scripts/
 │   └── verify-testnet.mjs     # Live 9-tx + negative-proof Protocol 30 Testnet E2E verifier
-└── web/                       # Next.js 16 + React 19 + Tailwind CSS 4 Treasury Console
+└── web/                       # Next.js 16 + React 19 + Tailwind CSS 4 Treasury Console (v0.3)
     ├── src/lib/quantumVault.ts
     └── src/components/VaultConsole.tsx
 ```
 
 ### Key Interactive Features in the Web Console (`web/`)
-- **1-Click Live Testnet Sandbox** — zero extension needed: funds 3 real Testnet accounts via Friendbot, generates a live 1,312-byte ML-DSA-44 keypair in-browser, deploys your own Vault + `W...` Envelope, and guides you through all 5 steps with real Stellar Expert links.
-- **Live Cryptographic Proof Lab** — click **Test Forged ML-DSA Sig** to flip 1 bit in a real 2,420-byte signature and watch Stellar Protocol 30 RPC reject it live on-chain.
-- **CAP-84 `W...` StrKey Live Decoder** — inspect the exact `C...` contract bytes and `u64` routing ID inside every envelope address.
-- **Custom Spend & ML-DSA Policy Controls** — send arbitrary amounts to any `G...` recipient, update caps via ML-DSA-44, trigger proactive Panic Freeze, export compliance JSON audit reports, or connect **Freighter / Varial** on Testnet.
+- **1-Click Live Testnet Sandbox:** Zero extension needed — funds 3 real Testnet accounts via Friendbot, generates a live 1,312-byte ML-DSA-44 keypair in-browser, deploys your own Vault + `W...` Envelope, and guides you through all 5 Attack-Defense steps with real Stellar Expert links.
+- **Air-Gapped Cold Signer & Permissionless Relayer:** Export your guardian bundle (`guardian.json`), inspect the canonical CAP-87 payload hex, sign completely offline via `node sdk/cli.mjs sign` (or local FIPS 204 simulator), verify locally, and broadcast permissionlessly on-chain.
+- **Live Protocol 30 Host-Function Telemetry:** Every transaction extracts exact Soroban RPC simulation `CPU instructions`, `minResourceFee (XLM)`, and client-side NIST FIPS 204 signing latency (`ms`), comparing CAP-84 vs CAP-87 live inside the Guardian card and Audit Feed.
+- **Live Cryptographic Proof Lab:** Click **Test Forged Sig** to flip 1 bit in a real 2,420-byte ML-DSA-44 signature and watch Stellar Protocol 30 RPC reject it (`HostError: Error(Crypto, InvalidInput)`).
+- **CAP-84 `W...` Live StrKey Decoder + SDK/CLI Drawer + Freighter / Varial Wallet Mode + Compliance Audit JSON Export.**
 
 ---
 
 ## How to Run
 
 ### 1. Start the Web App (Single Command)
-No secrets required — defaults point to our live Stellar Testnet Protocol 30 v0.2 contract (`web/.env.example` documents optional overrides):
+No secrets required — defaults point to our live Stellar Testnet Protocol 30 contract:
 
 ```bash
 cd web && npm install && npm run dev
@@ -88,7 +109,7 @@ cd web && npm install && npm run dev
 
 Open `http://localhost:3000` and click **Launch 1-Click Testnet Sandbox** (or **Inspect On-Chain** on Vault `#1`).
 
-### 2. Run Smart Contract Tests & Build WASM
+### 2. Run Smart Contract Tests & Build WASM (15 Unit Tests, 0 Warnings)
 Requires Rust (`wasm32v1-none` target) and Stellar CLI `30.0.1`:
 
 ```bash
@@ -96,19 +117,21 @@ cargo test
 stellar contract build
 ```
 
-### 3. Run Reusable SDK Unit Tests & Live Inspection CLI
+### 3. Run Reusable SDK Unit Tests, Air-Gapped Offline Signer & Live Benchmark CLI
 ```bash
 cd sdk && npm install && npm test
 
-# Inspect live on-chain Vault #1 directly from your terminal
+# Inspect live on-chain Vault #1 & benchmark Protocol 30 RPC CPU/fees
 node cli.mjs inspect 1
+node cli.mjs benchmark 1
 
 # Encode / decode CAP-84 W... Muxed Contract Addresses
 node cli.mjs encode 1
 node cli.mjs decode WAZNS5YB7LZ4KV43UVOE3L2432GO43Q3W576LG5RXWWH2IAFFJPTEAAAAAAAAAAAAG4QK
 
-# Generate a fresh NIST FIPS 204 ML-DSA-44 guardian keypair
-node cli.mjs keygen
+# Air-gapped offline ML-DSA-44 key generation & signing (zero network calls)
+node cli.mjs keygen --out guardian.json
+node cli.mjs sign <payload_hex> --keyfile guardian.json
 ```
 
 ### 4. Run the Live 9-Transaction Testnet E2E Verifier
@@ -120,5 +143,5 @@ cd scripts && npm install && node verify-testnet.mjs
 
 ## Honest Scope & Notes
 - Deployed and verified on **Stellar Testnet** (Protocol 30 "Bell") using the Testnet native XLM SAC (`CDLZ...CYSC`). Any Stellar Asset Contract (e.g., USDC SAC) is supported via `create_vault`'s `token` parameter.
-- In **1-Click Testnet Sandbox** mode, ephemeral Testnet keys and the demo ML-DSA-44 secret key are kept in browser `localStorage` purely for zero-friction Testnet evaluation (never use sandbox keys on Mainnet).
+- In **1-Click Testnet Sandbox** mode, ephemeral Testnet keys and the demo ML-DSA-44 secret key are kept in browser `localStorage` purely for zero-friction Testnet evaluation. For production security separation, use the **Air-Gapped Cold Signer** (`sdk/cli.mjs keygen --out` + `sdk/cli.mjs sign`) and permissionless relay flow.
 - License: MIT.

@@ -51,5 +51,5 @@
     <text x="1035" y="296" text-anchor="middle" fill="#E4E4E7">pq_emergency_freeze()</text>
   </g>
 
-  <text x="48" y="384" fill="#71717A" font-family="ui-monospace, monospace" font-size="12">Rust soroban-sdk 30.0.0 (9 tests) · @quantum-vault/sdk + CLI · Next.js 16 + @noble/post-quantum</text>
+  <text x="48" y="384" fill="#71717A" font-family="ui-monospace, monospace" font-size="12">Rust soroban-sdk 30.0.0 (15 tests) · @quantum-vault/sdk + Air-Gapped CLI · Next.js 16 + Protocol 30 Telemetry</text>
 </svg>
