@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Activity,
   AlertTriangle,
+  ArrowUpCircle,
   ArrowUpRight,
   Binary,
   Check,
@@ -41,6 +42,7 @@ import {
   type AuditEntry,
   type EnvelopeState,
   type GuardianKeyEntry,
+  type PqAlgCode,
   type PqBenchmarkRow,
   type SandboxKeys,
   type SandboxPreset,
@@ -71,6 +73,7 @@ import {
   pqApproveWithdrawalOnChain,
   pqEmergencyFreezeVaultOnChain,
   pqFreezeAndCancelOnChain,
+  pqRotateGuardiansOnChain,
   pqUnfreezeAndRotateOnChain,
   pqUpdateLimitOnChain,
   relayPreSignedQuorumOnChain,
@@ -101,6 +104,55 @@ interface ForgedProofState {
   flippedByteHex: string;
   algName: string;
 }
+
+interface UpgradeTargetOption {
+  id: "sovereign87" | "board87" | "quorum65" | "solo44";
+  alg: PqAlgCode;
+  threshold: number;
+  roles: string[];
+  label: string;
+  badge: string;
+  detail: string;
+}
+
+const UPGRADE_TARGETS: UpgradeTargetOption[] = [
+  {
+    id: "sovereign87",
+    alg: 87,
+    threshold: 1,
+    roles: ["Sovereign L5 Guardian"],
+    label: "ML-DSA-87 · 1-of-1 Sovereign",
+    badge: "NIST L5",
+    detail: "Max PQ margin · 2,592 B pk / 4,627 B sig",
+  },
+  {
+    id: "board87",
+    alg: 87,
+    threshold: 2,
+    roles: ["CFO L5 Key", "CTO L5 Key", "Legal L5 Key"],
+    label: "ML-DSA-87 · 2-of-3 Max PQ Board",
+    badge: "NIST L5",
+    detail: "2-of-3 quorum at highest FIPS 204 tier",
+  },
+  {
+    id: "quorum65",
+    alg: 65,
+    threshold: 2,
+    roles: ["CFO Cold Key", "CTO Cold Key", "Legal Guardian"],
+    label: "ML-DSA-65 · 2-of-3 CNSA 2.0",
+    badge: "NIST L3",
+    detail: "Fresh rotated board keys · 1,952 B pk",
+  },
+  {
+    id: "solo44",
+    alg: 44,
+    threshold: 1,
+    roles: ["Primary Guardian"],
+    label: "ML-DSA-44 · 1-of-1 Fast",
+    badge: "NIST L2",
+    detail: "Lowest fee (~0.0015 XLM) · 1,312 B pk",
+  },
+];
 
 function formatCountdown(secondsRemaining: number): string {
   if (secondsRemaining <= 0) return "00:00";
@@ -159,6 +211,11 @@ export function VaultConsole() {
   );
   const [airGapSigHex, setAirGapSigHex] = useState("");
   const [airGapSignMs, setAirGapSignMs] = useState<number | null>(null);
+
+  // Zero-downtime PQ Security Tier Upgrade / Guardian Rotation drawer
+  const [showUpgradeTier, setShowUpgradeTier] = useState(false);
+  const [upgradeTargetId, setUpgradeTargetId] =
+    useState<UpgradeTargetOption["id"]>("sovereign87");
 
   // Collapsible SDK & Benchmark drawers
   const [showSdkPanel, setShowSdkPanel] = useState(false);
@@ -517,6 +574,7 @@ export function VaultConsole() {
     setAudits([]);
     setForgedProof(null);
     setShowAirGap(false);
+    setShowUpgradeTier(false);
     setErrorMsg(null);
   }
 
@@ -838,6 +896,85 @@ export function VaultConsole() {
         telemetry: res.telemetry,
       });
       await refreshChainState(vault.id, newOwner);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyLabel(null);
+    }
+  }
+
+  async function handlePqUpgradeTier() {
+    if (!vault || activeQuorumSigners.length < vault.pqThreshold) return;
+    const target =
+      UPGRADE_TARGETS.find((t) => t.id === upgradeTargetId) ??
+      UPGRADE_TARGETS[0];
+    const fromSpec = getPqSpec(vault.pqAlgorithm);
+    const toSpec = getPqSpec(target.alg);
+    setErrorMsg(null);
+    setBusyLabel(
+      `Signing GUARDIANS upgrade (${fromSpec.name} → ${target.threshold}-of-${target.roles.length} ${toSpec.name}) via CAP-87...`
+    );
+    try {
+      const submitter = getGuardianSubmitterSigner();
+      const res = await pqRotateGuardiansOnChain(
+        submitter,
+        vault.id,
+        vault.pqNonce,
+        vault.pqAlgorithm,
+        activeQuorumSigners,
+        target.alg,
+        target.roles,
+        target.threshold
+      );
+
+      const nextSandboxKeys =
+        mode === "sandbox" && sandboxKeys
+          ? {
+              ...sandboxKeys,
+              pqAlgorithm: target.alg,
+              pqThreshold: target.threshold,
+              guardians: res.newGuardians,
+            }
+          : sandboxKeys;
+      const nextFreighterGuardians =
+        mode === "freighter" ? res.newGuardians : freighterGuardians;
+
+      setSandboxKeys(nextSandboxKeys);
+      setFreighterGuardians(nextFreighterGuardians);
+      setSelectedGuardianIndices(
+        Array.from({ length: target.threshold }, (_, i) => i)
+      );
+      setAirGapSigHex("");
+      setAirGapSignMs(null);
+      setShowUpgradeTier(false);
+
+      const auditItem: AuditEntry = {
+        id: crypto.randomUUID(),
+        action: "pq_rotate_guardians",
+        capTag: "CAP-87",
+        detail: `Upgraded quorum on-chain: ${vault.pqThreshold}-of-${vault.pqGuardiansHex.length} ${fromSpec.name} → ${target.threshold}-of-${target.roles.length} ${toSpec.name} (zero downtime)`,
+        txHash: res.hash,
+        timestamp: Date.now(),
+        meta: `${toSpec.name} · ${res.totalSigBytes.toLocaleString("en-US")} B proof`,
+        telemetry: res.telemetry,
+      };
+
+      setAudits((prev) => {
+        const updated = [auditItem, ...prev].slice(0, 40);
+        if (mode) {
+          persistSession({
+            mode,
+            sandboxKeys: nextSandboxKeys,
+            freighterAddress,
+            freighterGuardians: nextFreighterGuardians,
+            vaultId: vault.id,
+            audits: updated,
+          });
+        }
+        return updated;
+      });
+
+      await refreshChainState(vault.id, vault.owner);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
@@ -2612,6 +2749,110 @@ ALERT_WEBHOOK_URL=https://... node sdk/watchtower.mjs`}
                             className="w-full rounded-md bg-zinc-100 px-3 py-2 text-xs font-medium text-zinc-950 transition-colors hover:bg-white disabled:opacity-40"
                           >
                             Broadcast Pre-Signed Sig On-Chain
+                          </button>
+                        </div>
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowUpgradeTier((prev) => {
+                            if (!prev) {
+                              if (vault.pqAlgorithm === 44) {
+                                setUpgradeTargetId("quorum65");
+                              } else if (
+                                vault.pqAlgorithm === 87 &&
+                                vault.pqThreshold === 1
+                              ) {
+                                setUpgradeTargetId("board87");
+                              } else {
+                                setUpgradeTargetId("sovereign87");
+                              }
+                            }
+                            return !prev;
+                          });
+                        }}
+                        className={`inline-flex w-full items-center justify-center gap-1.5 rounded-md border px-3 py-2 font-mono text-xs transition-colors ${
+                          showUpgradeTier
+                            ? "border-emerald-500/40 bg-emerald-950/25 text-emerald-200"
+                            : "border-white/[0.1] bg-[#141418] text-zinc-300 hover:border-white/[0.22] hover:text-white"
+                        }`}
+                      >
+                        <ArrowUpCircle
+                          className="h-3.5 w-3.5 shrink-0 text-emerald-400"
+                          strokeWidth={1.5}
+                        />
+                        <span>
+                          {showUpgradeTier
+                            ? "Hide PQ Tier Upgrade"
+                            : "Upgrade PQ Tier / Rotate Quorum"}
+                        </span>
+                      </button>
+
+                      {showUpgradeTier && (
+                        <div className="space-y-3 rounded-lg border border-white/[0.1] bg-[#0B0B0E] p-3.5 font-mono text-[11px]">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="text-[10px] uppercase tracking-wider text-emerald-400">
+                              Zero-Downtime CAP-87 Tier Migration
+                            </span>
+                            <span className="text-[10px] text-zinc-500">
+                              Nonce #{vault.pqNonce}
+                            </span>
+                          </div>
+                          <p className="font-sans text-[11px] leading-relaxed text-zinc-400">
+                            Authorize{" "}
+                            <code className="font-mono text-zinc-300">
+                              pq_rotate_guardians
+                            </code>{" "}
+                            with your current {vault.pqThreshold}-of-
+                            {vault.pqGuardiansHex.length} {activeSpec.name}{" "}
+                            quorum to migrate security tiers or rotate keys
+                            without moving funds or changing{" "}
+                            <code className="font-mono text-zinc-300">W...</code>{" "}
+                            addresses.
+                          </p>
+
+                          <div className="space-y-1.5">
+                            {UPGRADE_TARGETS.map((opt) => {
+                              const active = upgradeTargetId === opt.id;
+                              const isCurrent =
+                                vault.pqAlgorithm === opt.alg &&
+                                vault.pqThreshold === opt.threshold &&
+                                vault.pqGuardiansHex.length === opt.roles.length;
+                              return (
+                                <button
+                                  key={opt.id}
+                                  type="button"
+                                  onClick={() => setUpgradeTargetId(opt.id)}
+                                  className={`w-full rounded border px-2.5 py-2 text-left transition-colors ${
+                                    active
+                                      ? "border-emerald-500/45 bg-emerald-950/25 text-zinc-100"
+                                      : "border-white/[0.06] bg-[#141418] text-zinc-400 hover:border-white/[0.18] hover:text-zinc-200"
+                                  }`}
+                                >
+                                  <div className="flex items-center justify-between gap-2">
+                                    <span className="text-[11px] font-semibold">
+                                      {opt.label}
+                                    </span>
+                                    <span className="shrink-0 rounded bg-white/[0.06] px-1.5 py-0.5 text-[9px] text-zinc-300">
+                                      {isCurrent ? "ROTATE KEYS" : opt.badge}
+                                    </span>
+                                  </div>
+                                  <p className="mt-0.5 text-[10px] text-zinc-500">
+                                    {opt.detail}
+                                  </p>
+                                </button>
+                              );
+                            })}
+                          </div>
+
+                          <button
+                            type="button"
+                            disabled={Boolean(busyLabel)}
+                            onClick={handlePqUpgradeTier}
+                            className="w-full rounded-md bg-emerald-500 px-3 py-2 text-xs font-semibold text-zinc-950 transition-colors hover:bg-emerald-400 disabled:opacity-40"
+                          >
+                            Sign &amp; Upgrade Quorum On-Chain
                           </button>
                         </div>
                       )}

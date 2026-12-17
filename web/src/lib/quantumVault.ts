@@ -374,6 +374,38 @@ export function buildRotateMessage(
   return new Uint8Array(Buffer.concat([prefixBuf, vBuf, nBuf, ownerBuf]));
 }
 
+export async function buildGuardiansRotateMessage(
+  vaultId: number,
+  nonce: number,
+  newAlg: PqAlgCode,
+  newThreshold: number,
+  newGuardiansHex: string[]
+): Promise<Uint8Array> {
+  const spec = getPqSpec(newAlg);
+  const keyBufs = newGuardiansHex.map((hex) => {
+    const bytes = hexToBytes(hex);
+    if (bytes.length !== spec.pkBytes) {
+      throw new Error(`Expected ${spec.pkBytes}-byte ${spec.name} key`);
+    }
+    return Buffer.from(bytes);
+  });
+  const concat = Buffer.concat(keyBufs);
+  const hashBuf = await crypto.subtle.digest("SHA-256", new Uint8Array(concat));
+
+  const prefixBuf = Buffer.from("GUARDIANS:", "utf8");
+  const vBuf = Buffer.alloc(8);
+  vBuf.writeBigUInt64BE(BigInt(vaultId));
+  const nBuf = Buffer.alloc(8);
+  nBuf.writeBigUInt64BE(BigInt(nonce));
+  const algBuf = Buffer.alloc(4);
+  algBuf.writeUInt32BE(newAlg);
+  const thrBuf = Buffer.alloc(4);
+  thrBuf.writeUInt32BE(newThreshold);
+  return new Uint8Array(
+    Buffer.concat([prefixBuf, vBuf, nBuf, algBuf, thrBuf, Buffer.from(hashBuf)])
+  );
+}
+
 export function generateMlDsaKeypair(alg: PqAlgCode = 44): {
   publicKey: Uint8Array;
   secretKey: Uint8Array;
@@ -1105,6 +1137,65 @@ export async function pqEmergencyFreezeVaultOnChain(
   ]);
   return {
     hash: res.hash,
+    totalSigBytes,
+    quorumCount: proofs.length,
+    telemetry: { ...res.telemetry, mlDsaSignMs: totalSignMs },
+  };
+}
+
+/**
+ * Live zero-downtime post-quantum security tier & quorum upgrade (`pq_rotate_guardians`):
+ * Upgrades an active vault across NIST FIPS 204 tiers (e.g. ML-DSA-44 -> 2-of-3 ML-DSA-65 -> ML-DSA-87)
+ * without moving funds or changing CAP-84 W... deposit addresses.
+ */
+export async function pqRotateGuardiansOnChain(
+  signer: TxSigner,
+  vaultId: number,
+  currentNonce: number,
+  currentAlg: PqAlgCode,
+  currentQuorumSigners: GuardianKeyEntry[],
+  targetAlg: PqAlgCode,
+  targetRoles: string[],
+  targetThreshold: number
+): Promise<{
+  hash: string;
+  newGuardians: GuardianKeyEntry[];
+  totalSigBytes: number;
+  quorumCount: number;
+  telemetry: TxTelemetry;
+}> {
+  const newGuardians: GuardianKeyEntry[] = targetRoles.map((role, index) => {
+    const kp = generateMlDsaKeypair(targetAlg);
+    return {
+      index,
+      role,
+      publicKeyHex: kp.publicKeyHex,
+      secretKeyHex: kp.secretKeyHex,
+    };
+  });
+  const newGuardiansHex = newGuardians.map((g) => g.publicKeyHex);
+  const msg = await buildGuardiansRotateMessage(
+    vaultId,
+    currentNonce,
+    targetAlg,
+    targetThreshold,
+    newGuardiansHex
+  );
+  const { proofs, totalSignMs, totalSigBytes } = signQuorumTimed(
+    currentAlg,
+    msg,
+    currentQuorumSigners
+  );
+  const res = await invokeContract(signer, "pq_rotate_guardians", [
+    nativeToScVal(BigInt(vaultId), { type: "u64" }),
+    nativeToScVal(targetAlg, { type: "u32" }),
+    guardiansToScVal(newGuardiansHex),
+    nativeToScVal(targetThreshold, { type: "u32" }),
+    proofsToScVal(proofs),
+  ]);
+  return {
+    hash: res.hash,
+    newGuardians,
     totalSigBytes,
     quorumCount: proofs.length,
     telemetry: { ...res.telemetry, mlDsaSignMs: totalSignMs },
