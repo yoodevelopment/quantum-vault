@@ -234,12 +234,22 @@ export function bytesToHex(bytes: Uint8Array): string {
 }
 
 export function hexToBytes(hex: string): Uint8Array {
-  const clean = hex.trim().replace(/^0x/, "");
+  const clean = hex.trim().replace(/^0x/i, "");
+  if (clean.length % 2 !== 0 || !/^[0-9a-fA-F]*$/.test(clean)) {
+    throw new Error("Invalid hex payload: must contain an even number of hexadecimal characters");
+  }
   const out = new Uint8Array(clean.length / 2);
   for (let i = 0; i < out.length; i++) {
     out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
   }
   return out;
+}
+
+export function isValidStellarAddress(addr: string): boolean {
+  const trimmed = addr.trim();
+  return (
+    StrKey.isValidEd25519PublicKey(trimmed) || StrKey.isValidContract(trimmed)
+  );
 }
 
 export function formatXlm(stroops: bigint): string {
@@ -530,7 +540,7 @@ export async function connectFreighterWallet(): Promise<{
     throw new Error(access.error?.message || "Wallet access declined");
   }
   const net = await freighterApi.getNetwork();
-  if (net.network && net.network.toUpperCase() !== "TESTNET") {
+  if (net.network && !net.network.toUpperCase().includes("TESTNET")) {
     throw new Error(
       `Wallet is on ${net.network}. Please switch Freighter / Varial to TESTNET.`
     );
@@ -692,11 +702,24 @@ export async function fetchFullVaultState(
   withdrawals: WithdrawalState[];
 }> {
   const vIdVal = nativeToScVal(BigInt(vaultId), { type: "u64" });
-  const [rawVaultRes, rawEnvelopesRes, rawWithdrawalsRes] = await Promise.all([
-    simulateRead(sourceAccount, "get_vault", [vIdVal]),
-    simulateRead(sourceAccount, "get_vault_envelopes", [vIdVal]),
-    simulateRead(sourceAccount, "get_vault_withdrawals", [vIdVal]),
-  ]);
+  let rawVaultRes: { value: unknown; telemetry: TxTelemetry };
+  let rawEnvelopesRes: { value: unknown; telemetry: TxTelemetry };
+  let rawWithdrawalsRes: { value: unknown; telemetry: TxTelemetry };
+  try {
+    [rawVaultRes, rawEnvelopesRes, rawWithdrawalsRes] = await Promise.all([
+      simulateRead(sourceAccount, "get_vault", [vIdVal]),
+      simulateRead(sourceAccount, "get_vault_envelopes", [vIdVal]),
+      simulateRead(sourceAccount, "get_vault_withdrawals", [vIdVal]),
+    ]);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (msg.includes("Error(Contract, #1)")) {
+      throw new Error(
+        `Vault #${vaultId} does not exist on Testnet yet (try inspecting Vault #1 or #2).`
+      );
+    }
+    throw err;
+  }
 
   const v = rawVaultRes.value as Record<string, unknown>;
   const alg = parsePqAlgorithm(v.pq_algorithm);

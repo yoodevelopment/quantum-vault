@@ -16,10 +16,10 @@
 
 # QuantumVault v1.0 — Post-Quantum M-of-N Treasury Vaults & Muxed Envelopes on Stellar Protocol 30 ("Bell")
 
-> **Live Production Console (v1.0):** **[https://quantum-vault-nine.vercel.app](https://quantum-vault-nine.vercel.app)** *(Click **Launch 1-Click Testnet Sandbox** — zero wallet extension required!)*  
+> **Live Production Console (v1.0):** **[https://quantum-vault-nine.vercel.app](https://quantum-vault-nine.vercel.app)** *(Click **Launch 1-Click Testnet Sandbox** — no wallet extension required.)*  
 > **1080p HD Live Testnet Demo Video (Narrated, 63s):** **[Watch / Download `QuantumVault_Demo.mp4`](https://github.com/yoodevelopment/quantum-vault/raw/main/assets/QuantumVault_Demo.mp4)**  
 > **Built for Stellar Hacks: Full Orbit (December 2026).**  
-> The first multi-envelope corporate treasury on Stellar Protocol 30 combining **CAP-84 `W...` Muxed Contract Addresses**, **PQ-locked spend caps with timelock interception + Live Watchtower RPC alerts**, **CAP-87 M-of-N NIST FIPS 204 ML-DSA-44 / ML-DSA-65 (CNSA 2.0) / ML-DSA-87 Guardian Quorums** with **zero-downtime live on-chain tier upgrades (`pq_rotate_guardians`)**, an **Air-Gapped Cold Signer / Permissionless Relayer**, and a **Live On-Chain Protocol 30 ML-DSA Benchmark Lab**.
+> A multi-envelope treasury vault on Stellar Protocol 30 combining **CAP-84 `W...` Muxed Contract Addresses**, **PQ-locked spend caps with timelock interception + Live Watchtower RPC alerts**, **CAP-87 M-of-N NIST FIPS 204 ML-DSA-44 / ML-DSA-65 (CNSA 2.0) / ML-DSA-87 Guardian Quorums** with **zero-downtime live on-chain tier upgrades (`pq_rotate_guardians`)**, an **Air-Gapped Cold Signer / Permissionless Relayer**, and a **Live On-Chain Protocol 30 ML-DSA Benchmark Lab**.
 
 ---
 
@@ -123,8 +123,8 @@ node cli.mjs sign <payload_hex> --keyfile cfo-guardian.json
 
 ---
 
-## Market Fit & Mainnet Roadmap
-Read our full cryptographic security specification in [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) and our post-hackathon **Stellar Community Fund (SCF)** Mainnet roadmap in [docs/SCF_PROPOSAL.md](docs/SCF_PROPOSAL.md).
+## Security Scope, Known Limitations & Mainnet Roadmap
+Read our cryptographic threat model — including **Section 5: Known Limitations & v1.1 Mainnet Audit Scope** (per-tx vs. rolling velocity caps, CAP-84 `deposit_muxed` vs. raw SAC transfers, contract-ID preimage binding, and pagination) — in [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md), and our post-hackathon **Stellar Community Fund (SCF)** roadmap in [docs/SCF_PROPOSAL.md](docs/SCF_PROPOSAL.md).
 
-- **Honest Scope:** Deployed and verified on **Stellar Testnet** (Protocol 30 "Bell") using the Testnet native XLM SAC (`CDLZ...CYSC`); `create_vault` accepts any Stellar Asset Contract (`USDC`, `EURC`, `PYUSD`). In 1-Click Sandbox mode, ephemeral keys stay in browser `localStorage` for frictionless judging; production deployments use the **Air-Gapped Cold Signer (`sdk/cli.mjs sign`)** and **Watchtower (`sdk/watchtower.mjs`)**.
+- **Testnet Scope:** Deployed and verified on **Stellar Testnet** (Protocol 30 "Bell") using the Testnet native XLM SAC (`CDLZ...CYSC`); `create_vault` accepts any Stellar Asset Contract (`USDC`, `EURC`, `PYUSD`). In 1-Click Sandbox mode, ephemeral keys stay in browser `localStorage` strictly for Testnet evaluation; production deployments use the **Air-Gapped Cold Signer (`sdk/cli.mjs sign`)** and **Watchtower (`sdk/watchtower.mjs`)**.
 - **License:** MIT.

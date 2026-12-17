@@ -69,6 +69,7 @@ import {
   generateMlDsaKeypair,
   getPqSpec,
   hexToBytes,
+  isValidStellarAddress,
   launchOneClickSandbox,
   pqApproveWithdrawalOnChain,
   pqEmergencyFreezeVaultOnChain,
@@ -581,21 +582,30 @@ export function VaultConsole() {
   async function handleCreateEnvelope(e: React.FormEvent) {
     e.preventDefault();
     if (!vault) return;
+    const labelClean = newEnvLabel.trim();
+    const limitNum = parseFloat(newEnvLimit);
+    if (!labelClean || labelClean.length > 64) {
+      setErrorMsg("Envelope name must be 1–64 characters.");
+      return;
+    }
+    if (!Number.isFinite(limitNum) || limitNum <= 0) {
+      setErrorMsg("Instant cap must be a valid number greater than 0 XLM.");
+      return;
+    }
     setErrorMsg(null);
-    setBusyLabel(`Creating CAP-84 W... envelope '${newEnvLabel}' on-chain...`);
+    setBusyLabel(`Creating CAP-84 W... envelope '${labelClean}' on-chain...`);
     try {
       const signer = getActiveOwnerSigner();
-      const limitNum = parseFloat(newEnvLimit);
       const res = await createEnvelopeOnChain(
         signer,
         vault.id,
-        newEnvLabel.trim(),
+        labelClean,
         limitNum
       );
       pushAudit({
         action: "create_envelope",
         capTag: "CAP-84",
-        detail: `Created '${newEnvLabel.trim()}' (cap ${limitNum} XLM) → ${shortenAddress(res.muxedWAddress, 8, 6)}`,
+        detail: `Created '${labelClean}' (cap ${limitNum} XLM) → ${shortenAddress(res.muxedWAddress, 8, 6)}`,
         txHash: res.hash,
         meta: `Envelope #${res.envelopeId}`,
         telemetry: res.telemetry,
@@ -649,6 +659,20 @@ export function VaultConsole() {
     explicitRecipient?: string
   ) {
     if (!vault) return;
+    if (!Number.isFinite(amountXlm) || amountXlm <= 0) {
+      setErrorMsg("Spend amount must be a valid number greater than 0 XLM.");
+      return;
+    }
+    const destination =
+      explicitRecipient?.trim() ||
+      sandboxKeys?.vendorPublic ||
+      Keypair.random().publicKey();
+    if (!isValidStellarAddress(destination)) {
+      setErrorMsg(
+        "Recipient must be a valid Stellar account (G...) or contract (C...) address."
+      );
+      return;
+    }
     setErrorMsg(null);
     setBusyLabel(
       isAttackSim
@@ -657,10 +681,6 @@ export function VaultConsole() {
     );
     try {
       const signer = getActiveOwnerSigner();
-      const destination =
-        explicitRecipient?.trim() ||
-        sandboxKeys?.vendorPublic ||
-        Keypair.random().publicKey();
       const res = await spendOnChain(signer, envItem.id, destination, amountXlm);
       if (res.outcome === "Queued") {
         pushAudit({
@@ -690,6 +710,10 @@ export function VaultConsole() {
 
   async function handlePqUpdateLimit(envItem: EnvelopeState, newCapXlm: number) {
     if (!vault || activeQuorumSigners.length < vault.pqThreshold) return;
+    if (!Number.isFinite(newCapXlm) || newCapXlm <= 0) {
+      setErrorMsg("New instant cap must be a valid number greater than 0 XLM.");
+      return;
+    }
     const spec = getPqSpec(vault.pqAlgorithm);
     setErrorMsg(null);
     setBusyLabel(
@@ -2618,6 +2642,15 @@ ALERT_WEBHOOK_URL=https://... node sdk/watchtower.mjs`}
                             </code>{" "}
                             and relay the {activeSpec.sigBytes.toLocaleString("en-US")} B
                             signature permissionlessly on-chain.
+                            {vault.pqThreshold > 1 && (
+                              <span className="mt-1 block text-zinc-500">
+                                Sandbox quorum note: for {vault.pqThreshold}-of-
+                                {vault.pqGuardiansHex.length} vaults, the remaining
+                                selected sandbox co-signer(s) attach automatically on
+                                broadcast; in production each guardian signs the same
+                                canonical hex offline.
+                              </span>
+                            )}
                           </p>
 
                           <div className="flex flex-wrap gap-1.5">

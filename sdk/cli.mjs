@@ -80,17 +80,31 @@ async function simRead(server, contract, account, method, args) {
 }
 
 async function cmdInspect(idArg) {
-  const vaultId = BigInt(idArg || "1");
+  let vaultId;
+  try {
+    vaultId = BigInt(idArg || "1");
+    if (vaultId < 1n) throw new Error();
+  } catch {
+    throw new Error(`Invalid vault_id "${idArg}". Expected a positive integer (e.g. 1).`);
+  }
   const server = new rpc.Server(RPC_URL);
   const contract = new Contract(CONTRACT_ID);
   const account = await server.getAccount(ANCHOR_ACCOUNT);
   const arg = [nativeToScVal(vaultId, { type: "u64" })];
 
-  const [vaultRes, envelopesRes, withdrawalsRes] = await Promise.all([
-    simRead(server, contract, account, "get_vault", arg),
-    simRead(server, contract, account, "get_vault_envelopes", arg),
-    simRead(server, contract, account, "get_vault_withdrawals", arg),
-  ]);
+  let vaultRes, envelopesRes, withdrawalsRes;
+  try {
+    [vaultRes, envelopesRes, withdrawalsRes] = await Promise.all([
+      simRead(server, contract, account, "get_vault", arg),
+      simRead(server, contract, account, "get_vault_envelopes", arg),
+      simRead(server, contract, account, "get_vault_withdrawals", arg),
+    ]);
+  } catch (err) {
+    if (String(err.message || err).includes("Error(Contract, #1)")) {
+      throw new Error(`Vault #${vaultId} does not exist on contract ${CONTRACT_ID}`);
+    }
+    throw err;
+  }
 
   const vault = vaultRes.value;
   const envelopes = envelopesRes.value;
@@ -136,6 +150,9 @@ async function cmdInspect(idArg) {
 function cmdKeygen(args) {
   const algIdx = args.indexOf("--alg");
   const alg = algIdx >= 0 ? Number(args[algIdx + 1]) : 44;
+  if (![44, 65, 87].includes(alg)) {
+    throw new Error(`Unsupported --alg "${args[algIdx + 1]}". Choose 44, 65, or 87.`);
+  }
   const spec = getPqSpec(alg);
   const outIdx = args.indexOf("--out");
   const outFile = outIdx >= 0 ? args[outIdx + 1] : null;

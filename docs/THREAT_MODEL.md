@@ -52,3 +52,27 @@ All integers are **big-endian**; every signature commits to FIPS 204 context `qu
 | `pq_update_limit` | `LIMIT:` | `prefix \|\| vault_id (u64) \|\| envelope_id (u64) \|\| new_limit (i128) \|\| pq_nonce (u64)` | 46 B |
 | `pq_emergency_freeze_vault` | `PANIC:` | `prefix \|\| vault_id (u64) \|\| pq_nonce (u64)` | 22 B |
 | `pq_rotate_guardians` | `GUARDIANS:` | `prefix \|\| vault_id (u64) \|\| pq_nonce (u64) \|\| new_alg (u32) \|\| new_threshold (u32) \|\| sha256(concat(new_guardians))` | 66 B |
+
+---
+
+## 5. Known Limitations, Trust Assumptions & v1.1 Mainnet Audit Scope
+
+QuantumVault v1.0 is a Testnet reference implementation deployed for Stellar Protocol 30 evaluation. The following architectural trade-offs and limitations are explicitly documented for security reviewers and scoped for our v1.1 Mainnet audit:
+
+1. **Per-Transaction Cap vs. Rolling Velocity Window (Splitting / "Smurfing"):**  
+   In v1.0, `envelope.spend_limit` bounds each individual `spend()` transaction. A compromised hot key could still execute repeated `<= spend_limit` transfers across consecutive ledgers until the Watchtower alerts guardians to trigger `pq_emergency_freeze_vault`.  
+   *Planned v1.1 fix:* add rolling epoch velocity accounting (`epoch_window_secs`, `epoch_limit`, `epoch_spent`) per envelope so cumulative rapid sub-cap drains also trip the timelock.
+
+2. **CAP-84 `deposit_muxed` Entry Point vs. Direct Raw SAC Transfers:**  
+   Soroban contracts do not currently receive automatic `on_receive` callbacks when an external account sends a classic `Payment` or raw SAC `transfer` directly to a contract address. QuantumVault routes envelope deposits explicitly through `deposit_muxed(from, destination: MuxedAddress, amount)`, which verifies `destination.address() == current_contract_address()`, extracts `MuxedAddress::id()`, and pulls tokens via SAC `transfer`. Direct untracked transfers sent outside `deposit_muxed` do not automatically credit an envelope balance.  
+   *Planned v1.1 fix:* add a guardian-authorized `pq_sweep_untracked(vault_id, envelope_id, proofs)` recovery method to sweep surplus SAC balances into a designated envelope.
+
+3. **Contract-Address Binding in CAP-87 Preimages:**  
+   v1.0 binds every signed payload to `PQ_CONTEXT` (`quantum-vault:v1:testnet`), `vault_id`, and monotonic `pq_nonce`, blocking cross-network and cross-vault replay on a given deployment. If an organization deployed two separate contract instances on the same network and reused identical ML-DSA guardian keys on matching `vault_id`s, signatures would share the same preimage.  
+   *Planned v1.1 fix:* append `env.current_contract_address()` (32-byte contract hash) to every canonical payload before Mainnet deployment.
+
+4. **Browser Testnet Sandbox vs. Air-Gapped Production Custody:**  
+   The web console's 1-Click Testnet Sandbox generates ephemeral Ed25519 and ML-DSA keys in browser memory strictly for frictionless Testnet testing (including auto-attaching remaining sandbox co-signers when testing single-signature offline CLI relay on a 2-of-3 vault). Production treasuries must generate and store guardian keys exclusively on offline devices (`sdk/cli.mjs keygen`) or hardware modules, collecting each co-signer's signature independently.
+
+5. **Index Vector Enumeration & Persistent TTL Archival:**  
+   `get_vault_envelopes` and `get_vault_withdrawals` iterate stored `Vec<u64>` index lists, and all persistent entries extend TTL (`LEDGER_TTL_BUMP = 518_400` ledgers ≈ 30 days) on access. Long-lived Mainnet vaults with hundreds of historical withdrawals require paginated read cursors and an external TTL/archival keeper.

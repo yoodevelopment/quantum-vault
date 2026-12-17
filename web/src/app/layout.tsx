@@ -15,7 +15,7 @@ const jetbrainsMono = JetBrains_Mono({
 export const metadata: Metadata = {
   title: "QuantumVault — Post-Quantum Treasury on Stellar Protocol 30",
   description:
-    "Multi-envelope corporate treasury on Stellar Protocol 30 (Bell) combining CAP-84 W... Muxed Contract Addresses, timelocked spend limits, and CAP-87 native ML-DSA-44 post-quantum emergency recovery.",
+    "Multi-envelope treasury on Stellar Protocol 30 (Bell) combining CAP-84 W... Muxed Contract Addresses, timelocked spend caps, and CAP-87 M-of-N ML-DSA-44/65/87 post-quantum guardian quorums.",
 };
 
 export default function RootLayout({
