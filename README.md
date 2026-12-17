@@ -17,9 +17,9 @@
 # QuantumVault v1.0 — Post-Quantum M-of-N Treasury Vaults & Muxed Envelopes on Stellar Protocol 30 ("Bell")
 
 > **Live Production Console (v1.0):** **[https://quantum-vault-nine.vercel.app](https://quantum-vault-nine.vercel.app)** *(Click **Launch 1-Click Testnet Sandbox** — zero wallet extension required!)*  
-> **1080p HD Live Testnet Demo Video:** **[Watch / Download `QuantumVault_Demo.mp4`](https://github.com/yoodevelopment/quantum-vault/raw/main/assets/QuantumVault_Demo.mp4)**  
+> **1080p HD Live Testnet Demo Video (Narrated, 63s):** **[Watch / Download `QuantumVault_Demo.mp4`](https://github.com/yoodevelopment/quantum-vault/raw/main/assets/QuantumVault_Demo.mp4)**  
 > **Built for Stellar Hacks: Full Orbit (December 2026).**  
-> The first multi-envelope corporate treasury on Stellar Protocol 30 combining **CAP-84 `W...` Muxed Contract Addresses**, **PQ-locked spend caps with timelock interception + Live Watchtower RPC alerts**, **CAP-87 M-of-N NIST FIPS 204 ML-DSA-44 / ML-DSA-65 (CNSA 2.0) / ML-DSA-87 Guardian Quorums**, an **Air-Gapped Cold Signer / Permissionless Relayer**, and a **Live On-Chain Protocol 30 ML-DSA Benchmark Lab**.
+> The first multi-envelope corporate treasury on Stellar Protocol 30 combining **CAP-84 `W...` Muxed Contract Addresses**, **PQ-locked spend caps with timelock interception + Live Watchtower RPC alerts**, **CAP-87 M-of-N NIST FIPS 204 ML-DSA-44 / ML-DSA-65 (CNSA 2.0) / ML-DSA-87 Guardian Quorums** with **zero-downtime live on-chain tier upgrades (`pq_rotate_guardians`)**, an **Air-Gapped Cold Signer / Permissionless Relayer**, and a **Live On-Chain Protocol 30 ML-DSA Benchmark Lab**.
 
 ---
 
@@ -57,6 +57,7 @@ Measured directly on live `soroban-testnet.stellar.org` via `bench_verify_pq()` 
 | 7 | `pq_freeze_and_cancel` (**CFO+Legal ML-DSA-65** · 7.00M CPU) | **CAP-87 Quorum Kill-Switch** | [`18e1b1de...`](https://stellar.expert/explorer/testnet/tx/18e1b1deb5ffc2b060a945487e89b897c866e2e331bde706e08c2f7457733fa3) |
 | 8 | `pq_unfreeze_and_rotate` (**CTO+Legal ML-DSA-65** · 6.66M CPU) | **CAP-87 Post-Quantum Recovery** | [`0affd087...`](https://stellar.expert/explorer/testnet/tx/0affd087271fa8a1ed4a67be429520f6312902c5bbb499bb1500e11916255d5d) |
 | 9 | `create_vault` Vault #2 (**ML-DSA-87 NIST Level 5**) | **CAP-87 Max Quantum Tier** | [`24b9bcbe...`](https://stellar.expert/explorer/testnet/tx/24b9bcbec59432b3f336310fb2ada80a72ffdbc6f73fcf5324e6f82b59b2bcdf) |
+| 10 | `pq_rotate_guardians` (**ML-DSA-44 → 2-of-3 ML-DSA-65**) | **CAP-87 Zero-Downtime Tier Upgrade** | [`1344fea2...`](https://stellar.expert/explorer/testnet/tx/1344fea23d01b362131359dcfe4156e4d9d1be4e2865d0c826e6b2f4b68a5c43) |
 
 ---
 
